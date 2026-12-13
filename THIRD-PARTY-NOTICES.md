@@ -7,6 +7,9 @@ locations) come from [Kerosene](https://github.com/ACDevkit/Kerosene), under the
 
 ## Landmark positions (CC BY 4.0)
 
+Taking cash and weapons (`src/rob.rs`) uses the addresses and method of Kerosene (`wallet.cpp`,
+`spawn.cpp`), which credits KillianG/gta6-mod-sdk, letilav0/VISE (MIT) and the worldsmith contributors.
+
 Where `data/locations.txt` is present, its positions come from "GTA VI Landmarks Data" (CC BY 4.0) by
 gtadb.org and contributors, https://map.gtadb.org (reformatted, regions and categories added).
 
@@ -14,6 +17,11 @@ gtadb.org and contributors, https://map.gtadb.org (reformatted, regions and cate
 
 The behaviour of the context menu (hold a key, point, click) was inspired by
 [ContextMenu](https://github.com/Kiminaze/ContextMenu) for FiveM by Kiminaze. None of its code is used.
+
+## Vehicle prices
+
+`data/sale_values.txt` holds WAiNK scan readings published by howtovideogame.com,
+https://howtovideogame.com/gta-6-car-sell-values/. They are indicative and may be wrong.
 
 ## Kerosene license
 

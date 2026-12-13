@@ -4,6 +4,7 @@
 mod context;
 mod data;
 mod game;
+mod info;
 mod items;
 mod keys;
 mod lang;
@@ -12,6 +13,7 @@ mod natives;
 mod overlay;
 mod product;
 mod rawinput;
+mod rob;
 mod settings;
 mod trainer;
 mod vicehook;
@@ -134,6 +136,7 @@ unsafe extern "C" fn script() {
             keys::CTX_SPEED.store(speed.to_bits(), SeqCst);
             keys::CTX_ENABLED.store(!mod_menu_busy(), SeqCst);
             context.frame(api, &mut trainer);
+            rob::tick(api, &mut trainer);
             toast(api, &trainer);
             overlay::publish();
             if !keys::context_held() && std::mem::take(&mut trainer.dirty) {

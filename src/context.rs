@@ -32,6 +32,9 @@ struct Target {
     mine: bool,
     model: u64,
     tag: Option<Tag>,
+    /// Ce qu un personnage a encore sur lui.
+    cash: i64,
+    weapon: u32,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -43,7 +46,7 @@ enum Sub {
 #[derive(Clone, Copy)]
 enum Act {
     Delete, Bring, GoTo, Freeze(bool), Visible(bool), God(bool), Launch, Explode, Note,
-    Kill, Heal, HandsUp, Wander, Calm, Follow, Attack, Search, GetOut, Empty, Revive, Seat,
+    Kill, Heal, HandsUp, Wander, Calm, Follow, Attack, Search, TakeCash, TakeWeapon, TakeAll, GetOut, Empty, Revive, Seat,
     Drive, Ride, Leave, Repair, Boost, Lock(bool), Door(u64, bool), AllDoors(bool), Pick,
     /// Fonction du jeu appliquee a la cible, avec ces arguments.
     Call(u64, &'static [Arg]),
@@ -75,6 +78,16 @@ type Entries = Vec<(&'static str, Act)>;
 fn actions(target: &Target, in_car: bool) -> Entries {
     use Act::*;
     let open = |s| Open(s);
+    let mut thefts: Entries = Vec::new();
+    if target.cash > 0 {
+        thefts.push(("Voler son argent", TakeCash));
+    }
+    if target.weapon != 0 {
+        thefts.push(("Voler son arme", TakeWeapon));
+    }
+    if thefts.len() > 1 {
+        thefts.push(("Tout voler", TakeAll));
+    }
     let mut list: Entries = match target.kind {
         Kind::Me => {
             let mut list = vec![("Me soigner", Menu(Action::Heal)), ("God mode", Toggle(Switch::God)),
@@ -91,6 +104,7 @@ fn actions(target: &Target, in_car: bool) -> Entries {
         }
         Kind::Ped if target.dead => {
             let mut list = vec![("Reanimer", Revive), ("Fouiller le corps", Search)];
+            list.extend(thefts);
             if target.seated {
                 list.push(("Sortir le corps", GetOut));
             }
@@ -98,6 +112,7 @@ fn actions(target: &Target, in_car: bool) -> Entries {
         }
         Kind::Ped => {
             let mut list = vec![("Fouiller", Search)];
+            list.extend(thefts);
             if target.seated {
                 list.push(("Le faire descendre", GetOut));
             }
@@ -319,7 +334,7 @@ const INFO: f32 = 0.021;
 
 #[repr(C, align(16))]
 #[derive(Default)]
-struct Out([u64; 2]);
+pub(crate) struct Out(pub [u64; 2]);
 
 unsafe fn flag(api: &Api, id: u64, e: Entity) -> bool {
     api.call(id, &[E(e)])[0] & 0xFF != 0
@@ -401,11 +416,12 @@ unsafe fn probe(api: &Api, x: f32, y: f32, aspect: f32, range: f32, choose_self:
     };
     let distance = [0, 1, 2].map(|i| (at[i] - camera[i]).powi(2)).iter().sum::<f32>().sqrt();
     let mut target = Target { kind, entity, at, distance, part: 0, dead: false, seated: false,
-        mine: car == Some(entity), model: 0, tag: None };
+        mine: car == Some(entity), model: 0, tag: None, cash: 0, weapon: 0 };
     match kind {
         Kind::Ped => {
             target.dead = api.call(IS_PED_DEAD_OR_DYING, &[E(entity), I(1)])[0] & 0xFF != 0;
             target.seated = api.call(IS_PED_IN_ANY_VEHICLE, &[E(entity), I(0), I(0), I(0)])[0] & 0xFF != 0;
+            (target.cash, target.weapon) = crate::rob::loot(api, entity);
         }
         Kind::Vehicle => target.part = part(api, entity, at),
         _ => {}
@@ -467,6 +483,18 @@ unsafe fn details(api: &Api, target: &Target, names: &[(u64, String)]) -> Vec<St
         }
         lines.push(format!("{} 0x{:016X}", crate::lang::tr("Modele"), target.model));
     }
+    match target.kind {
+        Kind::Me | Kind::Ped => crate::info::ped(api, target.entity, &mut lines),
+        Kind::Vehicle => crate::info::vehicle(api, target.entity, target.model, &mut lines),
+        Kind::Object => crate::info::object(api, target.entity, &mut lines),
+        Kind::World => {}
+    }
+    if target.cash > 0 {
+        lines.push(format!("{} {} $", crate::lang::tr("Argent"), target.cash));
+    }
+    if target.weapon != 0 {
+        lines.push(crate::lang::tr("Arme").to_string());
+    }
     lines.push(format!("X {:.2}   Y {:.2}", at[0], at[1]));
     let mut last = format!("Z {:.2}", at[2]);
     if target.kind != Kind::World {
@@ -515,11 +543,16 @@ unsafe fn perform(api: &Api, t: &mut Trainer, act: Act, target: &Target) {
     let e = target.entity;
     match act {
         Act::Delete => delete(api, target),
+        Act::TakeCash => crate::rob::take_cash(api, t, e),
+        Act::TakeWeapon => crate::rob::take_weapon(api, t, e),
+        Act::TakeAll => {
+            crate::rob::take_cash(api, t, e);
+            crate::rob::take_weapon(api, t, e);
+        }
         Act::Search => {
-            let money = api.call(GET_PED_MONEY, &[E(e)])[0] as u32 as i32;
-            let mut weapon = Out::default();
-            let found = api.call(GET_CURRENT_PED_WEAPON, &[E(e), I(weapon.0.as_mut_ptr() as u64), I(1)]);
-            let armed = if found[0] & 0xFF != 0 { "arme en main" } else { "pas d'arme en main" };
+            let money = crate::rob::cash(api, e);
+            crate::log::write(&format!("search: cash {money} $, weapon {:08X}", crate::rob::weapon(api, e)));
+            let armed = if crate::rob::weapon(api, e) != 0 { "arme" } else { "pas d'arme" };
             t.say(format!("{money} $  -  {}", crate::lang::tr(armed)));
         }
         Act::GetOut => {
@@ -949,14 +982,21 @@ mod showcase {
 
     fn target(kind: Kind) -> Target {
         Target { kind, entity: [1, 1], at: [0.0; 3], distance: 4.0, part: 0, dead: false, seated: false,
-            mine: false, model: 0x6B13B6B43F959856, tag: None }
+            mine: false, model: 0x6B13B6B43F959856, tag: None, cash: if kind == Kind::Ped { 120 } else { 0 },
+            weapon: (kind == Kind::Ped) as u32 }
     }
 
     /// The menu of `target` with the mouse at `cursor`, `sub` being the open submenu.
     unsafe fn scene(api: &Api, t: &Trainer, target: &Target, sub: Option<Sub>, cursor: (f32, f32)) {
         let accent = ACCENTS[0].1;
-        let info = vec!["Model 0x6B13B6B43F959856".to_string(), "X -1234.50   Y 5678.20".to_string(),
+        let mut info = vec!["Model 0x6B13B6B43F959856".to_string(), "X -1234.50   Y 5678.20".to_string(),
             "Z 12.30   Heading 90 deg".to_string()];
+        let state: &[&str] = match target.kind {
+            Kind::Vehicle => &["Engine 100%   Body 92%   Tank 100%", "Locked   Burst tyres 0", "Tracker : basic",
+                "WAiNK : sells for ~6650 $ (low 3150 $)", "Registration ~24500 $"],
+            _ => &["Health 180 / 200"],
+        };
+        info.extend(state.iter().map(|s| s.to_string()));
         let list = actions(target, false);
         let (left, top) = (0.06, 0.07);
         panel(api, t, Some((&title(target), &info)), &list, left, top, cursor, accent);
@@ -973,7 +1013,7 @@ mod showcase {
         let Some(folder) = std::env::var_os("SHOWCASE").map(std::path::PathBuf::from) else { return };
         let api = crate::vicehook::offline();
         let t = Trainer::default();
-        let mut film = Film::new((60, 50, 760, 760));
+        let mut film = Film::new((60, 50, 760, 860));
         // Top of the row holding the entry that opens `sub`, in the main list.
         let row_of = |target: &Target, sub: Sub| {
             let index = actions(target, false).iter().position(|a| matches!(a.1, Act::Open(s) if s == sub)).unwrap();

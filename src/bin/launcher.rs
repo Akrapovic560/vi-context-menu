@@ -19,6 +19,7 @@ use windows_sys::Win32::System::Diagnostics::ToolHelp::*;
 use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleA, GetModuleHandleW, GetProcAddress};
 use windows_sys::Win32::System::Memory::*;
 use windows_sys::Win32::System::Threading::*;
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::EnableWindow;
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
 const INJECT: usize = 1;
@@ -29,6 +30,11 @@ const VERSION: &str = env!("CARGO_PKG_VERSION");
 static STATUS: Mutex<String> = Mutex::new(String::new());
 static BUSY: AtomicBool = AtomicBool::new(false);
 static mut LABEL: HWND = null_mut();
+static mut BUTTONS: [HWND; 3] = [null_mut(); 3];
+/// Set by a finished update: start the new launcher and leave.
+static RESTART: AtomicBool = AtomicBool::new(false);
+/// Present in the environment of a launcher started by an update.
+const UPDATED: &str = "LAUNCHER_UPDATED";
 
 fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain([0]).collect()
@@ -53,6 +59,24 @@ fn game() -> Option<u32> {
                 found = Some(e.th32ProcessID);
             }
             more = Process32NextW(snap, &mut e);
+        }
+        CloseHandle(snap);
+        found
+    }
+}
+
+/// The DLL only works once ViceHook is in the game, which takes a moment after the game starts.
+fn hooked(pid: u32) -> bool {
+    unsafe {
+        let snap = CreateToolhelp32Snapshot(TH32CS_SNAPMODULE, pid);
+        let mut e: MODULEENTRY32W = std::mem::zeroed();
+        e.dwSize = size_of_val(&e) as u32;
+        let mut found = false;
+        let mut more = Module32FirstW(snap, &mut e);
+        while more != 0 && !found {
+            let len = e.szModule.iter().position(|&c| c == 0).unwrap_or(0);
+            found = String::from_utf16_lossy(&e.szModule[..len]).eq_ignore_ascii_case("ViceHook.dll");
+            more = Module32NextW(snap, &mut e);
         }
         CloseHandle(snap);
         found
@@ -94,6 +118,9 @@ fn inject(pid: u32) -> Result<(), String> {
     if active(pid) {
         return Ok(());
     }
+    if !hooked(pid) {
+        return Err("ViceHook is not loaded in the game (yet)".into());
+    }
     let dll = folder()?.join(product::DLL);
     if !dll.is_file() {
         return Err(format!("{} must be next to the launcher", product::DLL));
@@ -128,7 +155,7 @@ fn inject(pid: u32) -> Result<(), String> {
         }
         CloseHandle(process);
         (ok && wait_until(|| active(pid))).then_some(())
-            .ok_or_else(|| "injection failed (is ViceHook loaded in the game?)".into())
+            .ok_or_else(|| "injection failed".into())
     }
 }
 
@@ -224,7 +251,8 @@ fn update() -> Result<String, String> {
     if let Some(pid) = pid {
         inject(pid)?;
     }
-    Ok(format!("Updated to {tag}. Restart the launcher to finish."))
+    RESTART.store(true, SeqCst);
+    Ok(format!("Updated to {tag}. Restarting..."))
 }
 
 /// Runs a button without freezing the window.
@@ -236,7 +264,10 @@ fn start(command: usize) {
         let result = match command {
             UPDATE => update(),
             _ => game().ok_or_else(|| "the game is not running".to_string()).and_then(|pid| match command {
-                INJECT => inject(pid).map(|()| product::READY.to_string()),
+                INJECT => inject(pid).map(|()| match std::env::var_os(UPDATED) {
+                    Some(_) => format!("Updated to v{VERSION}. {}", product::READY),
+                    None => product::READY.to_string(),
+                }),
                 _ => eject(pid).map(|()| "Ejected.".to_string()),
             }),
         };
@@ -255,12 +286,40 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             start(wp & 0xFFFF);
         }
         WM_TIMER => {
+            if RESTART.swap(false, SeqCst) {
+                let restarted = folder().and_then(|f| Command::new(f.join(product::LAUNCHER))
+                    .args(std::env::args_os().skip(1)).env(UPDATED, "1").spawn().map_err(|e| e.to_string()));
+                match restarted {
+                    Ok(_) => {
+                        DestroyWindow(hwnd);
+                        return 0;
+                    }
+                    Err(e) => say(format!("Updated. Restart the launcher yourself ({e}).")),
+                }
+            }
             // Injects by itself as soon as the game shows up.
-            if WAITING.load(SeqCst) && !BUSY.load(SeqCst) && game().is_some() {
+            let (pid, busy) = (game(), BUSY.load(SeqCst));
+            let ready = pid.is_some_and(hooked);
+            // A game started again is injected again.
+            if pid.is_none() && !WAITING.swap(true, SeqCst) {
+                say("Waiting for the game...");
+            }
+            if ready && !busy && WAITING.load(SeqCst) {
                 WAITING.store(false, SeqCst);
                 start(INJECT);
             }
-            let text = wide(&STATUS.lock().unwrap());
+            let (pid, busy) = (game(), BUSY.load(SeqCst));
+            let injected = pid.is_some_and(active);
+            for (button, usable) in BUTTONS.into_iter().zip([ready && !injected, injected, true]) {
+                EnableWindow(button, (usable && !busy) as i32);
+            }
+            let state = match (pid, injected) {
+                (None, _) => "Game: not running",
+                (_, true) => "Game: running  -  menu: injected",
+                _ if !ready => "Game: running  -  waiting for ViceHook",
+                _ => "Game: running  -  menu: not injected",
+            };
+            let text = wide(&format!("{state}\n{}", STATUS.lock().unwrap()));
             let mut shown = [0u16; 512];
             let len = GetWindowTextW(LABEL, shown.as_mut_ptr(), 512) as usize;
             if shown[..len] != text[..text.len() - 1] {
@@ -278,6 +337,13 @@ fn main() {
     if let Ok(folder) = folder() {
         for name in [product::DLL, product::LAUNCHER] {
             let _ = std::fs::remove_file(folder.join(format!("{name}.old")));
+        }
+    }
+    // Copies injected by earlier runs; the one still loaded in the game cannot be deleted.
+    for entry in std::fs::read_dir(std::env::temp_dir()).into_iter().flatten().flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name.starts_with(&format!("{}_", product::ID)) && name.ends_with(".dll") {
+            let _ = std::fs::remove_file(entry.path());
         }
     }
     say("Waiting for the game...");
@@ -303,15 +369,15 @@ fn main() {
         let title = wide(&format!("{} v{VERSION}", product::NAME));
         let window = CreateWindowExW(0, class.as_ptr(), title.as_ptr(),
             WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_VISIBLE,
-            CW_USEDEFAULT, CW_USEDEFAULT, 396, 170, null_mut(), null_mut(), instance, null());
+            CW_USEDEFAULT, CW_USEDEFAULT, 396, 190, null_mut(), null_mut(), instance, null());
         let child = |kind: &str, text: &str, x, y, w, h, id: usize| {
             CreateWindowExW(0, wide(kind).as_ptr(), wide(text).as_ptr(), WS_CHILD | WS_VISIBLE,
                 x, y, w, h, window, id as _, instance, null())
         };
         for (i, (text, id)) in [("Inject", INJECT), ("Eject", EJECT), ("Update", UPDATE)].into_iter().enumerate() {
-            child("BUTTON", text, 16 + i as i32 * 120, 16, 110, 34, id);
+            BUTTONS[i] = child("BUTTON", text, 16 + i as i32 * 120, 16, 110, 34, id);
         }
-        LABEL = child("STATIC", "", 16, 66, 350, 56, 0);
+        LABEL = child("STATIC", "", 16, 66, 350, 76, 0);
         SetTimer(window, 1, 500, None);
         let mut msg: MSG = std::mem::zeroed();
         while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {

@@ -16,10 +16,15 @@ not game footage.*
 
 - **Vehicles:** actions for the part you point at (door, hood, trunk), get in as driver or passenger,
   pick the lock, force everyone out, engine, lights, condition, driving
-- **Characters:** search, behaviour, health, make them get out, revive
+- **Characters:** search, **steal their cash and weapon**, behaviour, health, make them get out, revive
+  (stealing only works on game build "Xbox Series 1.0.2.1": cash goes to your wallet, up to $20,000, and
+  the HUD shows it after your next purchase)
 - **Objects:** move, turn, freeze, delete; mark an object as a door or a vending machine
 - **Yourself:** health, appearance, movement, police, teleport, time, weather
-- **Everything:** coordinates, model and heading shown above the actions
+- **Everything:** coordinates, model, heading, health and condition shown above the actions
+- **Vehicle report:** engine, body, tank, lock, tyres, tracker, and an indicative WAiNK sale value and
+  registration cost ([community scan readings](https://howtovideogame.com/gta-6-car-sell-values/); the
+  game does not let scripts read its real price, which changes with damage, story progress and sales)
 - English / French, choice of key, cursor speed and range
 
 ## Requirements
@@ -35,7 +40,8 @@ not game footage.*
 2. Extract it into any folder you own (not inside Program Files). Keep `vi_context_menu.dll` next to
    `vi-context-menu-launcher.exe`.
 3. Start the game.
-4. Run `vi-context-menu-launcher.exe`. It injects as soon as it sees the game process (`vodka.exe` by default).
+4. Run `vi-context-menu-launcher.exe`. It waits for the game (`vodka.exe` by default) and ViceHook, then
+   injects by itself. **Inject**, **Eject** and **Update** are also buttons in its window.
    If your game process has another name, pass it as an argument: `vi-context-menu-launcher.exe mygame.exe`.
 
 Windows SmartScreen or your antivirus may warn you: the launcher is unsigned and injects a DLL into
@@ -45,7 +51,7 @@ another process, which is what such warnings look for. The source is here and re
 ## Update
 
 Click **Update** in the launcher. It downloads the latest release, checks the files against
-`SHA256SUMS`, replaces them and injects again. Restart the launcher afterwards.
+`SHA256SUMS`, replaces them, injects again and restarts itself.
 
 ## Uninstall
 
