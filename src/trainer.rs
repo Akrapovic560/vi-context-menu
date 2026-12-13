@@ -13,6 +13,8 @@ pub struct Trainer {
     pub spots: [Option<[f32; 3]>; 5],
     pub message: Option<(String, Instant)>,
     pub dirty: bool,
+    /// Asked from the context menu: show the F2 panel.
+    pub open_settings: bool,
     saved_max_wanted: u64,
     tough: Entity,
     tyres: Entity,
@@ -30,6 +32,7 @@ impl Default for Trainer {
             choice[s as usize] = s.default_choice();
         }
         Self {
+            open_settings: false,
             on: [false; SWITCHES], applied: [false; SWITCHES], choice, spots: [None; 5],
             message: None, dirty: false, saved_max_wanted: 5, tough: [0; 2], tyres: [0; 2],
             floating: [0; 2], noclip: [0; 2], landing: None, last_position: None,

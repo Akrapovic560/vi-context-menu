@@ -15,7 +15,8 @@ not game footage.*
 ## Features
 
 - **Vehicles:** actions for the part you point at (door, hood, trunk), get in as driver or passenger,
-  pick the lock, force everyone out, engine, lights, condition, driving
+  pick the lock, force everyone out, **kill the engine** (it cannot drive, without any damage), engine,
+  lights, condition, driving
 - **Characters:** search, **steal their cash and weapon**, behaviour, health, make them get out, revive
   (stealing only works on game build "Xbox Series 1.0.2.1": cash goes to your wallet, up to $20,000, and
   the HUD shows it after your next purchase)
@@ -67,8 +68,11 @@ Click **Eject**, delete the folder, and delete `%APPDATA%\vi_context_menu` (sett
 Inside a car, right click your car and use **Me** for actions on yourself. During noclip, **C** goes
 down (Space goes up).
 
-**Settings** are in the menu itself: right click yourself or the ground, then **Options** (language,
-key, cursor speed, range, what can be selected, save and load a config).
+**Settings:** press **F2** (or right click yourself or the ground, then **Settings**) for a panel with the
+language, colour, position, key, cursor speed, range, slow motion, what can be selected, 5 config slots
+and eject. Arrows move, Left and Right change a value, Enter selects, Backspace goes back.
+
+![Settings](docs/settings.png)
 
 Map scenery that the game does not treat as an object can only be selected as ground.
 
@@ -91,7 +95,7 @@ cargo build --release
 ```
 
 The DLL and the launcher are in `target/release`. The pictures of this page are generated with
-`SHOWCASE=docs cargo test --release --lib showcase`.
+`SHOWCASE=docs cargo test --release --lib showcase -- --test-threads=1`.
 
 To publish an update: raise `version` in `Cargo.toml`, commit, then push a tag `vX.Y.Z`.
 

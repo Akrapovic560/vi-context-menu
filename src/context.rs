@@ -40,13 +40,13 @@ struct Target {
 #[derive(Clone, Copy, PartialEq)]
 enum Sub {
     Health, Look, Movement, Police, Weapons, World, Time, Weather, Travel, MyCar, Me,
-    Behave, Doors, Engine, Condition, Driving, Physics, Move, Tools, Explosions, Options,
+    Behave, Doors, Engine, Condition, Driving, Physics, Move, Tools, Explosions,
 }
 
 #[derive(Clone, Copy)]
 enum Act {
     Delete, Bring, GoTo, Freeze(bool), Visible(bool), God(bool), Launch, Explode, Note,
-    Kill, Heal, HandsUp, Wander, Calm, Follow, Attack, Search, TakeCash, TakeWeapon, TakeAll, GetOut, Empty, Revive, Seat,
+    Kill, Heal, HandsUp, Wander, Calm, Follow, Attack, Search, TakeCash, TakeWeapon, TakeAll, KillEngine, ReviveEngine, OpenSettings, GetOut, Empty, Revive, Seat,
     Drive, Ride, Leave, Repair, Boost, Lock(bool), Door(u64, bool), AllDoors(bool), Pick,
     /// Fonction du jeu appliquee a la cible, avec ces arguments.
     Call(u64, &'static [Arg]),
@@ -95,7 +95,7 @@ fn actions(target: &Target, in_car: bool) -> Entries {
                 ("Mouvement  >", open(Sub::Movement)), ("Police  >", open(Sub::Police)),
                 ("Armes  >", open(Sub::Weapons)), ("Teleportation  >", open(Sub::Travel)),
                 ("Monde  >", open(Sub::World)), ("Heure  >", open(Sub::Time)),
-                ("Meteo  >", open(Sub::Weather)), ("Options  >", open(Sub::Options))];
+                ("Meteo  >", open(Sub::Weather)), ("Options (F2)", OpenSettings)];
             if in_car {
                 list.push(("Ma voiture  >", open(Sub::MyCar)));
             }
@@ -138,6 +138,11 @@ fn actions(target: &Target, in_car: bool) -> Entries {
                 list.extend([("Monter au volant", Drive), ("Monter en passager", Ride)]);
             }
             list.push(("Faire sortir les occupants", Empty));
+            list.push(if crate::engine::killed(target.entity) {
+                ("Relancer le moteur", ReviveEngine)
+            } else {
+                ("Tuer le moteur", KillEngine)
+            });
             list.extend([("Portes  >", open(Sub::Doors)), ("Moteur et phares  >", open(Sub::Engine)),
                 ("Etat  >", open(Sub::Condition)), ("Conduite  >", open(Sub::Driving))]);
             list
@@ -154,7 +159,7 @@ fn actions(target: &Target, in_car: bool) -> Entries {
             return vec![("Me teleporter ici", TeleportHere),
                 ("Explosions  >", open(Sub::Explosions)), ("Teleportation  >", open(Sub::Travel)),
                 ("Monde  >", open(Sub::World)), ("Heure  >", open(Sub::Time)),
-                ("Meteo  >", open(Sub::Weather)), ("Options  >", open(Sub::Options)), ("Noter ces infos", Note)];
+                ("Meteo  >", open(Sub::Weather)), ("Options (F2)", OpenSettings), ("Noter ces infos", Note)];
         }
     };
     list.extend([("Deplacer  >", open(Sub::Move)), ("Physique  >", open(Sub::Physics)),
@@ -259,18 +264,6 @@ fn submenu(sub: Sub, target: &Target) -> Entries {
         Sub::Tools => vec![("Exploser", Explode), ("Invisible", Visible(false)), ("Visible", Visible(true)),
             ("Indestructible", God(true)), ("Destructible", God(false)), ("Supprimer", Delete)],
         Sub::Explosions => vec![("Petite", Boom(1.0)), ("Moyenne", Boom(5.0)), ("Enorme", Boom(20.0))],
-        Sub::Options => vec![("Touche : Ctrl", Set(Setting::CtxKey, 0)), ("Touche : Alt", Set(Setting::CtxKey, 1)),
-            ("Touche : molette", Set(Setting::CtxKey, 2)), ("Curseur lent", Set(Setting::CtxSens, 1)),
-            ("Curseur normal", Set(Setting::CtxSens, 2)), ("Curseur rapide", Set(Setting::CtxSens, 3)),
-            ("Portee 50 m", Set(Setting::CtxRange, 1)), ("Portee 300 m", Set(Setting::CtxRange, 3)),
-            ("Ralentir le temps", Toggle(S::CtxSlowMo)), ("Infos au survol", Toggle(S::CtxInfo)),
-            ("Choisir les personnages", Toggle(S::CtxPeds)), ("Choisir les vehicules", Toggle(S::CtxVehicles)),
-            ("Choisir les objets", Toggle(S::CtxObjects)), ("English", Set(Setting::Language, 0)),
-            ("Francais", Set(Setting::Language, 1)), ("Turquoise", Set(Setting::Accent, 0)),
-            ("Vert", Set(Setting::Accent, 1)), ("Rose", Set(Setting::Accent, 2)),
-            ("Enregistrer la config", Menu(Action::ConfigSave(0))),
-            ("Charger une config", Menu(Action::ConfigLoad(0))),
-            ("Reinitialiser les reglages", Menu(Action::ConfigReset))],
     }
 }
 
@@ -543,6 +536,12 @@ unsafe fn perform(api: &Api, t: &mut Trainer, act: Act, target: &Target) {
     let e = target.entity;
     match act {
         Act::Delete => delete(api, target),
+        Act::OpenSettings => t.open_settings = true,
+        Act::KillEngine => {
+            crate::engine::kill(api, e);
+            t.say("Moteur tue");
+        }
+        Act::ReviveEngine => crate::engine::restore(api, e),
         Act::TakeCash => crate::rob::take_cash(api, t, e),
         Act::TakeWeapon => crate::rob::take_weapon(api, t, e),
         Act::TakeAll => {
@@ -974,7 +973,7 @@ impl Context {
 }
 
 /// Pictures of the README, drawn by the menu's own code (no game needed):
-/// SHOWCASE=docs cargo test --release --lib showcase
+/// SHOWCASE=docs cargo test --release --lib showcase -- --test-threads=1
 #[cfg(test)]
 mod showcase {
     use super::*;

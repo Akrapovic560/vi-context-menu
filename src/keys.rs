@@ -7,6 +7,20 @@ use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
 static HELD: [AtomicBool; 256] = [const { AtomicBool::new(false) }; 256];
 
+/// Settings panel open (set by the script), and whether F2 may open it.
+pub static OPEN: AtomicBool = AtomicBool::new(false);
+pub static PANEL_ALLOWED: AtomicBool = AtomicBool::new(true);
+/// Last panel key pressed, read by the script (0 = none).
+pub static KEY: AtomicU32 = AtomicU32::new(0);
+
+fn panel_key(vk: u16) -> bool {
+    if vk == VK_F2 {
+        return PANEL_ALLOWED.load(SeqCst);
+    }
+    OPEN.load(SeqCst)
+        && matches!(vk, VK_UP | VK_DOWN | VK_LEFT | VK_RIGHT | VK_RETURN | VK_BACK | VK_PRIOR | VK_NEXT)
+}
+
 unsafe fn game_in_front() -> bool {
     let mut pid = 0;
     GetWindowThreadProcessId(GetForegroundWindow(), &mut pid);
@@ -28,6 +42,18 @@ pub unsafe extern "system" fn hook(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT
                 hold_context(false);
                 return 1;
             }
+        }
+        if pressed && panel_key(vk) && game_in_front() {
+            // Repeats only count for moving.
+            let repeat = held.swap(true, SeqCst);
+            if !repeat || matches!(vk, VK_UP | VK_DOWN) {
+                KEY.store(vk as u32, SeqCst);
+            }
+            return 1;
+        }
+        // Release of a key the game never saw pressed.
+        if !pressed && held.swap(false, SeqCst) {
+            return 1;
         }
     }
     CallNextHookEx(std::ptr::null_mut(), code, wp, lp)

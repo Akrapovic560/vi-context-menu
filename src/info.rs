@@ -78,6 +78,9 @@ pub unsafe fn vehicle(api: &Api, car: Entity, model: u64, lines: &mut Vec<String
     if yes(api, IS_VEHICLE_STOLEN, &[E(car)]) {
         state += &format!("   {}", tr("Volee"));
     }
+    if crate::engine::killed(car) {
+        state += &format!("   {}", tr("Moteur tue"));
+    }
     lines.push(state);
     if let Some(level) = tracker(api, car) {
         lines.push(format!("{} : {}", tr("Traceur"), tr(level)));

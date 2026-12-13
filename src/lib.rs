@@ -3,6 +3,7 @@
 
 mod context;
 mod data;
+mod engine;
 mod game;
 mod info;
 mod items;
@@ -11,6 +12,7 @@ mod lang;
 mod log;
 mod natives;
 mod overlay;
+mod panel;
 mod product;
 mod rawinput;
 mod rob;
@@ -120,26 +122,47 @@ unsafe extern "C" fn script() {
     let mut trainer = Trainer::default();
     settings::load(&mut trainer);
     let mut context = context::Context::default();
+    let mut settings_panel = panel::Menu::new();
     loop {
         if STOP.load(SeqCst) {
             if !STOPPED.load(SeqCst) {
                 settings::save(&trainer);
                 trainer.restore(api);
+                engine::restore_all(api);
                 STOPPED.store(true, SeqCst);
                 log::write("ejected");
             }
         } else {
             trainer.tick(api);
+            let busy = mod_menu_busy();
+            let typed = keys::KEY.swap(0, SeqCst) as u16;
+            if std::mem::take(&mut trainer.open_settings) {
+                settings_panel.open = true;
+            }
+            if settings_panel.key(typed, api, &mut trainer) {
+                STOP.store(true, SeqCst);
+            }
+            settings_panel.open &= !busy;
+            keys::OPEN.store(settings_panel.open, SeqCst);
+            keys::PANEL_ALLOWED.store(!busy, SeqCst);
+            if settings_panel.open {
+                (api.block_input)(2); // pad d-pad, A and B
+            }
             lang::ENGLISH.store(trainer.choice[items::Setting::Language as usize] == 0, SeqCst);
             keys::CTX_KEY.store(trainer.choice[items::Setting::CtxKey as usize] as u32, SeqCst);
             let speed = items::Setting::CtxSens.value(trainer.choice[items::Setting::CtxSens as usize]);
             keys::CTX_SPEED.store(speed.to_bits(), SeqCst);
-            keys::CTX_ENABLED.store(!mod_menu_busy(), SeqCst);
+            keys::CTX_ENABLED.store(!busy && !settings_panel.open, SeqCst);
             context.frame(api, &mut trainer);
             rob::tick(api, &mut trainer);
-            toast(api, &trainer);
+            engine::tick(api);
+            if settings_panel.open {
+                settings_panel.draw(api, &trainer);
+            } else {
+                toast(api, &trainer);
+            }
             overlay::publish();
-            if !keys::context_held() && std::mem::take(&mut trainer.dirty) {
+            if !keys::context_held() && !settings_panel.open && std::mem::take(&mut trainer.dirty) {
                 settings::save(&trainer);
             }
         }
