@@ -1,0 +1,47 @@
+name: build
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Test
+        run: cargo test --release --locked
+
+      - name: Build
+        run: cargo build --release --locked
+
+      - name: Package
+        shell: bash
+        run: |
+          mkdir dist
+          cp target/release/vi_context_menu.dll target/release/vi-context-menu-launcher.exe LICENSE THIRD-PARTY-NOTICES.md README.md dist/
+          cd dist
+          sha256sum vi_context_menu.dll vi-context-menu-launcher.exe | sed 's/ \*/  /' > SHA256SUMS
+          7z a vi-context-menu.zip vi_context_menu.dll vi-context-menu-launcher.exe LICENSE THIRD-PARTY-NOTICES.md README.md
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: vi-context-menu
+          path: dist/
+
+      - name: Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+          test "$GITHUB_REF_NAME" = "v$version" || { echo "tag does not match Cargo.toml version $version"; exit 1; }
+          gh release create "$GITHUB_REF_NAME" dist/vi-context-menu.zip dist/vi_context_menu.dll dist/vi-context-menu-launcher.exe dist/SHA256SUMS \
+            --title "VI Context Menu $GITHUB_REF_NAME" --generate-notes

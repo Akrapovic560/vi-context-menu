@@ -1,0 +1,347 @@
+//! Small window: injects the DLL into the game, ejects it, and updates from GitHub releases.
+#![windows_subsystem = "windows"]
+
+#[path = "../product.rs"]
+mod product;
+
+use std::os::windows::ffi::OsStrExt;
+use std::os::windows::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::ptr::{null, null_mut};
+use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+use std::sync::Mutex;
+use std::thread::sleep;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use windows_sys::Win32::Foundation::*;
+use windows_sys::Win32::System::Diagnostics::Debug::WriteProcessMemory;
+use windows_sys::Win32::System::Diagnostics::ToolHelp::*;
+use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleA, GetModuleHandleW, GetProcAddress};
+use windows_sys::Win32::System::Memory::*;
+use windows_sys::Win32::System::Threading::*;
+use windows_sys::Win32::UI::WindowsAndMessaging::*;
+
+const INJECT: usize = 1;
+const EJECT: usize = 2;
+const UPDATE: usize = 3;
+const VERSION: &str = env!("CARGO_PKG_VERSION");
+
+static STATUS: Mutex<String> = Mutex::new(String::new());
+static BUSY: AtomicBool = AtomicBool::new(false);
+static mut LABEL: HWND = null_mut();
+
+fn wide(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain([0]).collect()
+}
+
+fn say(text: impl Into<String>) {
+    *STATUS.lock().unwrap() = text.into();
+}
+
+/// Process to inject into: first argument, or vodka.exe.
+fn game() -> Option<u32> {
+    let target = std::env::args().nth(1).unwrap_or_else(|| "vodka.exe".into());
+    unsafe {
+        let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+        let mut e: PROCESSENTRY32W = std::mem::zeroed();
+        e.dwSize = size_of_val(&e) as u32;
+        let mut found = None;
+        let mut more = Process32FirstW(snap, &mut e);
+        while more != 0 && found.is_none() {
+            let len = e.szExeFile.iter().position(|&c| c == 0).unwrap_or(0);
+            if String::from_utf16_lossy(&e.szExeFile[..len]).eq_ignore_ascii_case(&target) {
+                found = Some(e.th32ProcessID);
+            }
+            more = Process32NextW(snap, &mut e);
+        }
+        CloseHandle(snap);
+        found
+    }
+}
+
+fn eject_event(pid: u32) -> Vec<u16> {
+    wide(&format!("Local\\{}_Eject_{pid}", product::ID))
+}
+
+/// The DLL is running as long as its eject event exists.
+fn active(pid: u32) -> bool {
+    unsafe {
+        let handle = OpenEventW(EVENT_MODIFY_STATE, 0, eject_event(pid).as_ptr());
+        if handle.is_null() {
+            return false;
+        }
+        CloseHandle(handle);
+        true
+    }
+}
+
+fn wait_until(state: impl Fn() -> bool) -> bool {
+    (0..100).any(|_| {
+        let done = state();
+        if !done {
+            sleep(Duration::from_millis(100));
+        }
+        done
+    })
+}
+
+fn folder() -> Result<PathBuf, String> {
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    exe.parent().map(Path::to_path_buf).ok_or_else(|| "cannot find my folder".into())
+}
+
+fn inject(pid: u32) -> Result<(), String> {
+    if active(pid) {
+        return Ok(());
+    }
+    let dll = folder()?.join(product::DLL);
+    if !dll.is_file() {
+        return Err(format!("{} must be next to the launcher", product::DLL));
+    }
+    // Inject a copy, so the original can be updated while the game runs.
+    let stamp = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis());
+    let copy = std::env::temp_dir().join(format!("{}_{stamp}.dll", product::ID));
+    std::fs::copy(&dll, &copy).map_err(|e| e.to_string())?;
+    let path: Vec<u16> = copy.as_os_str().encode_wide().chain([0]).collect();
+    let bytes = path.len() * 2;
+    unsafe {
+        let process = OpenProcess(
+            PROCESS_CREATE_THREAD | PROCESS_QUERY_INFORMATION | PROCESS_VM_OPERATION
+                | PROCESS_VM_WRITE | PROCESS_VM_READ,
+            0, pid);
+        if process.is_null() {
+            return Err("access to the game denied".into());
+        }
+        let remote = VirtualAllocEx(process, null(), bytes, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+        let mut ok = !remote.is_null()
+            && WriteProcessMemory(process, remote, path.as_ptr().cast(), bytes, null_mut()) != 0;
+        if ok {
+            let kernel = GetModuleHandleA(b"kernel32.dll\0".as_ptr());
+            let load = GetProcAddress(kernel, b"LoadLibraryW\0".as_ptr()).unwrap();
+            let start: unsafe extern "system" fn(*mut std::ffi::c_void) -> u32 = std::mem::transmute(load);
+            let thread = CreateRemoteThread(process, null(), 0, Some(start), remote, 0, null_mut());
+            ok = !thread.is_null() && WaitForSingleObject(thread, 15000) == WAIT_OBJECT_0;
+            if ok {
+                VirtualFreeEx(process, remote, 0, MEM_RELEASE);
+            }
+            CloseHandle(thread);
+        }
+        CloseHandle(process);
+        (ok && wait_until(|| active(pid))).then_some(())
+            .ok_or_else(|| "injection failed (is ViceHook loaded in the game?)".into())
+    }
+}
+
+fn eject(pid: u32) -> Result<(), String> {
+    unsafe {
+        let handle = OpenEventW(EVENT_MODIFY_STATE, 0, eject_event(pid).as_ptr());
+        if handle.is_null() {
+            return Err("not injected".into());
+        }
+        SetEvent(handle);
+        CloseHandle(handle);
+    }
+    wait_until(|| !active(pid)).then_some(()).ok_or_else(|| "the game did not answer".into())
+}
+
+// ---- updates --------------------------------------------------------------------------------------
+
+/// Runs a Windows tool without a console window and returns what it printed.
+fn tool(program: &str, args: &[&str]) -> Result<String, String> {
+    let system = std::env::var("SystemRoot").unwrap_or_else(|_| "C:\\Windows".into());
+    let out = Command::new(format!("{system}\\System32\\{program}"))
+        .args(args).creation_flags(CREATE_NO_WINDOW).output().map_err(|e| e.to_string())?;
+    if !out.status.success() {
+        return Err(format!("{program} failed (no internet, or no release yet?)"));
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+fn numbers(version: &str) -> Vec<u32> {
+    version.trim_start_matches('v').split('.').map(|n| n.parse().unwrap_or(0)).collect()
+}
+
+/// Tag of the latest release, for example "v1.2.0".
+fn latest() -> Result<String, String> {
+    let url = format!("https://api.github.com/repos/{}/releases/latest", product::REPO);
+    let json = tool("curl.exe", &["-sSfL", "-H", "User-Agent: launcher", &url])?;
+    let after = json.split("\"tag_name\"").nth(1).ok_or("unexpected answer from GitHub")?;
+    let tag = after.split('"').nth(1).ok_or("unexpected answer from GitHub")?;
+    let valid = !tag.is_empty() && tag.chars().all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-');
+    valid.then(|| tag.to_string()).ok_or_else(|| "unexpected version name".into())
+}
+
+fn sha256(file: &Path) -> Result<String, String> {
+    let out = tool("certutil.exe", &["-hashfile", &file.to_string_lossy(), "SHA256"])?;
+    out.lines().nth(1).map(|l| l.replace(' ', "").to_lowercase()).ok_or_else(|| "cannot hash file".into())
+}
+
+/// Downloads the files of a release into `into` as `<name>.new`, checking each against SHA256SUMS.
+fn download(tag: &str, into: &Path) -> Result<Vec<&'static str>, String> {
+    let base = format!("https://github.com/{}/releases/download/{tag}", product::REPO);
+    let sums = tool("curl.exe", &["-sSfL", &format!("{base}/SHA256SUMS")])?;
+    let files = vec![product::DLL, product::LAUNCHER];
+    for name in &files {
+        let target = into.join(format!("{name}.new"));
+        tool("curl.exe", &["-sSfL", "-o", &target.to_string_lossy(), &format!("{base}/{name}")])?;
+        let expected = sums.lines()
+            .find_map(|line| line.split_once("  ").filter(|(_, n)| n.trim() == *name).map(|(h, _)| h.to_lowercase()))
+            .ok_or("checksum missing")?;
+        if sha256(&target)? != expected {
+            let _ = std::fs::remove_file(&target);
+            return Err(format!("{name}: checksum does not match, update cancelled"));
+        }
+    }
+    Ok(files)
+}
+
+/// A running program cannot be overwritten, but it can be renamed.
+fn replace(folder: &Path, name: &str) -> std::io::Result<()> {
+    let (current, old, new) = (folder.join(name), folder.join(format!("{name}.old")), folder.join(format!("{name}.new")));
+    let _ = std::fs::remove_file(&old);
+    if current.exists() {
+        std::fs::rename(&current, &old)?;
+    }
+    std::fs::rename(new, current)
+}
+
+fn update() -> Result<String, String> {
+    say("Checking for updates...");
+    let tag = latest()?;
+    if numbers(&tag) <= numbers(VERSION) {
+        return Ok(format!("Already up to date (v{VERSION})."));
+    }
+    say(format!("Downloading {tag}..."));
+    let folder = folder()?;
+    let files = download(&tag, &folder)?;
+    let pid = game().filter(|&pid| active(pid));
+    if let Some(pid) = pid {
+        eject(pid)?;
+    }
+    for name in files {
+        replace(&folder, name).map_err(|e| format!("{name}: {e}"))?;
+    }
+    if let Some(pid) = pid {
+        inject(pid)?;
+    }
+    Ok(format!("Updated to {tag}. Restart the launcher to finish."))
+}
+
+/// Runs a button without freezing the window.
+fn start(command: usize) {
+    if BUSY.swap(true, SeqCst) {
+        return;
+    }
+    std::thread::spawn(move || {
+        let result = match command {
+            UPDATE => update(),
+            _ => game().ok_or_else(|| "the game is not running".to_string()).and_then(|pid| match command {
+                INJECT => inject(pid).map(|()| product::READY.to_string()),
+                _ => eject(pid).map(|()| "Ejected.".to_string()),
+            }),
+        };
+        say(result.unwrap_or_else(|e| format!("Error: {e}")));
+        BUSY.store(false, SeqCst);
+    });
+}
+
+unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    static WAITING: AtomicBool = AtomicBool::new(true);
+    match msg {
+        WM_COMMAND => {
+            if wp & 0xFFFF != UPDATE {
+                WAITING.store(false, SeqCst);
+            }
+            start(wp & 0xFFFF);
+        }
+        WM_TIMER => {
+            // Injects by itself as soon as the game shows up.
+            if WAITING.load(SeqCst) && !BUSY.load(SeqCst) && game().is_some() {
+                WAITING.store(false, SeqCst);
+                start(INJECT);
+            }
+            let text = wide(&STATUS.lock().unwrap());
+            let mut shown = [0u16; 512];
+            let len = GetWindowTextW(LABEL, shown.as_mut_ptr(), 512) as usize;
+            if shown[..len] != text[..text.len() - 1] {
+                SetWindowTextW(LABEL, text.as_ptr());
+            }
+        }
+        WM_DESTROY => PostQuitMessage(0),
+        _ => return DefWindowProcW(hwnd, msg, wp, lp),
+    }
+    0
+}
+
+fn main() {
+    // Left over by a previous update.
+    if let Ok(folder) = folder() {
+        for name in [product::DLL, product::LAUNCHER] {
+            let _ = std::fs::remove_file(folder.join(format!("{name}.old")));
+        }
+    }
+    say("Waiting for the game...");
+    std::thread::spawn(|| {
+        if let Ok(tag) = latest() {
+            if numbers(&tag) > numbers(VERSION) {
+                say(format!("Update {tag} available: click Update."));
+            }
+        }
+    });
+    unsafe {
+        let instance = GetModuleHandleW(null());
+        let class = wide(product::ID);
+        let wc = WNDCLASSW {
+            lpfnWndProc: Some(wndproc),
+            hInstance: instance,
+            lpszClassName: class.as_ptr(),
+            hbrBackground: 16 as _, // dialog colour
+            hCursor: LoadCursorW(null_mut(), IDC_ARROW),
+            ..std::mem::zeroed()
+        };
+        RegisterClassW(&wc);
+        let title = wide(&format!("{} v{VERSION}", product::NAME));
+        let window = CreateWindowExW(0, class.as_ptr(), title.as_ptr(),
+            WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_VISIBLE,
+            CW_USEDEFAULT, CW_USEDEFAULT, 396, 170, null_mut(), null_mut(), instance, null());
+        let child = |kind: &str, text: &str, x, y, w, h, id: usize| {
+            CreateWindowExW(0, wide(kind).as_ptr(), wide(text).as_ptr(), WS_CHILD | WS_VISIBLE,
+                x, y, w, h, window, id as _, instance, null())
+        };
+        for (i, (text, id)) in [("Inject", INJECT), ("Eject", EJECT), ("Update", UPDATE)].into_iter().enumerate() {
+            child("BUTTON", text, 16 + i as i32 * 120, 16, 110, 34, id);
+        }
+        LABEL = child("STATIC", "", 16, 66, 350, 56, 0);
+        SetTimer(window, 1, 500, None);
+        let mut msg: MSG = std::mem::zeroed();
+        while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn versions_compare() {
+        assert!(numbers("v1.10.0") > numbers("1.9.3"));
+        assert!(numbers("v1.0.0") <= numbers("1.0.0"));
+    }
+
+    /// Needs a published release: cargo test --bins -- --ignored
+    #[test]
+    #[ignore]
+    fn downloads_the_latest_release() {
+        let into = std::env::temp_dir().join(format!("{}_update_test", product::ID));
+        std::fs::create_dir_all(&into).unwrap();
+        let tag = latest().unwrap();
+        for name in download(&tag, &into).unwrap() {
+            replace(&into, name).unwrap();
+            assert!(into.join(name).metadata().unwrap().len() > 50_000);
+        }
+        let _ = std::fs::remove_dir_all(into);
+    }
+}
