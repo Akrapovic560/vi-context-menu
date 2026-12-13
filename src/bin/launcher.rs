@@ -319,7 +319,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 _ if !ready => "Game: running  -  waiting for ViceHook",
                 _ => "Game: running  -  menu: not injected",
             };
-            let text = wide(&format!("{state}\n{}", STATUS.lock().unwrap()));
+            let text = wide(&format!("Version {VERSION}\n{state}\n{}", STATUS.lock().unwrap()));
             let mut shown = [0u16; 512];
             let len = GetWindowTextW(LABEL, shown.as_mut_ptr(), 512) as usize;
             if shown[..len] != text[..text.len() - 1] {
@@ -369,7 +369,7 @@ fn main() {
         let title = wide(&format!("{} v{VERSION}", product::NAME));
         let window = CreateWindowExW(0, class.as_ptr(), title.as_ptr(),
             WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_VISIBLE,
-            CW_USEDEFAULT, CW_USEDEFAULT, 396, 190, null_mut(), null_mut(), instance, null());
+            CW_USEDEFAULT, CW_USEDEFAULT, 396, 210, null_mut(), null_mut(), instance, null());
         let child = |kind: &str, text: &str, x, y, w, h, id: usize| {
             CreateWindowExW(0, wide(kind).as_ptr(), wide(text).as_ptr(), WS_CHILD | WS_VISIBLE,
                 x, y, w, h, window, id as _, instance, null())
@@ -377,7 +377,7 @@ fn main() {
         for (i, (text, id)) in [("Inject", INJECT), ("Eject", EJECT), ("Update", UPDATE)].into_iter().enumerate() {
             BUTTONS[i] = child("BUTTON", text, 16 + i as i32 * 120, 16, 110, 34, id);
         }
-        LABEL = child("STATIC", "", 16, 66, 350, 76, 0);
+        LABEL = child("STATIC", "", 16, 66, 350, 96, 0);
         SetTimer(window, 1, 500, None);
         let mut msg: MSG = std::mem::zeroed();
         while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {

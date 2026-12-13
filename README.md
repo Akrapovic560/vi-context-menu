@@ -23,6 +23,7 @@ not game footage.*
 - **Objects:** move, turn, freeze, delete; mark an object as a door or a vending machine
 - **Yourself:** health, appearance, movement, police, teleport, time, weather
 - **Everything:** coordinates, model, heading, health and condition shown above the actions
+- **Compact:** six buttons at a time under the information, with a scroll bar (mouse wheel, click or drag)
 - **Vehicle report:** engine, body, tank, lock, tyres, tracker, and an indicative WAiNK sale value and
   registration cost ([community scan readings](https://howtovideogame.com/gta-6-car-sell-values/); the
   game does not let scripts read its real price, which changes with damage, story progress and sales)
@@ -62,7 +63,8 @@ Click **Eject**, delete the folder, and delete `%APPDATA%\vi_context_menu` (sett
 
 1. Hold **Ctrl**: a cursor appears and the camera stops following the mouse.
 2. Move it over something: its type and distance are shown.
-3. **Right click** to open its menu. Hover a line with an arrow to open the submenu.
+3. **Right click** to open its menu. Hover a line with an arrow to open the submenu. Scroll longer lists
+   with the mouse wheel or the scroll bar.
 4. **Click** an action. Click outside the menu to close it; release Ctrl to leave.
 
 Inside a car, right click your car and use **Me** for actions on yourself. During noclip, **C** goes

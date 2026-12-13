@@ -3,6 +3,7 @@ use crate::game::*;
 use crate::items::{Action, Setting, Switch, ACCENTS};
 use crate::keys;
 use crate::natives::*;
+use crate::scroll::View;
 use crate::overlay;
 use std::sync::atomic::Ordering::SeqCst;
 use crate::trainer::Trainer;
@@ -311,6 +312,10 @@ pub struct Context {
     /// Cible choisie et coin haut gauche de son menu.
     chosen: Option<(Target, f32, f32)>,
     sub: Option<Sub>,
+    /// Buttons scrolled past in the menu and in the submenu.
+    scroll: [usize; 2],
+    /// Scroll bar being dragged.
+    drag: Option<usize>,
     tags: Option<Vec<(u64, Tag)>>,
     /// Noms connus des modeles (vehicules et personnages).
     names: Option<Vec<(u64, String)>>,
@@ -324,6 +329,8 @@ const ROW: f32 = 0.028;
 const WIDTH: f32 = 0.18;
 const HEAD: f32 = 0.032;
 const INFO: f32 = 0.021;
+/// Width of the scroll bar column.
+const BAR: f32 = 0.012;
 
 #[repr(C, align(16))]
 #[derive(Default)]
@@ -722,6 +729,21 @@ fn height(rows: usize, head: f32) -> f32 {
     rows as f32 * ROW + head + 0.008
 }
 
+fn view(list: &[(&str, Act)]) -> View {
+    View::new(list.iter().map(|a| !matches!(a.1, Act::Section)))
+}
+
+/// What the mouse did since the last picture.
+#[derive(Clone, Copy)]
+struct Mouse {
+    at: (f32, f32),
+    /// Left or right button.
+    click: bool,
+    /// Left button: may grab a scroll bar.
+    pressed: bool,
+    notches: i32,
+}
+
 fn head(info: usize) -> f32 {
     HEAD + info as f32 * INFO + 0.008
 }
@@ -731,10 +753,14 @@ fn within((x, y): (f32, f32), left: f32, top: f32, height: f32) -> bool {
 }
 
 /// Dessine une liste ; renvoie l'action sous le curseur. Le titre et les infos ne se selectionnent pas.
-unsafe fn panel(api: &Api, t: &Trainer, header: Option<(&str, &[String])>, list: &[(&str, Act)], left: f32, top: f32,
-                (x, y): (f32, f32), accent: u32) -> Option<Act> {
+unsafe fn panel(api: &Api, t: &Trainer, header: Option<(&str, &[String])>, list: &[(&str, Act)],
+                (offset, left, top): (usize, f32, f32), (x, y): (f32, f32), accent: u32) -> Option<Act> {
     let above = header.map_or(0.0, |h| head(h.1.len()));
-    api.rect(left, top, WIDTH, height(list.len(), above), 0x0F1117F2);
+    let view = view(list);
+    let scrolls = view.max() > 0;
+    // Room kept at the right for the scroll bar.
+    let wide = if scrolls { WIDTH - BAR } else { WIDTH };
+    api.rect(left, top, WIDTH, height(view.rows(), above), 0x0F1117F2);
     let mut first = top + 0.004;
     if let Some((title, info)) = header {
         api.rect(left, top, WIDTH, 0.003, accent);
@@ -747,7 +773,13 @@ unsafe fn panel(api: &Api, t: &Trainer, header: Option<(&str, &[String])>, list:
     }
     let bar = if header.is_some() { 2 } else { 4 };
     let mut hovered = None;
-    for (i, (label, act)) in list.iter().enumerate() {
+    if scrolls {
+        let track = view.rows() as f32 * ROW;
+        let (at, size) = view.thumb(offset);
+        api.rect(left + WIDTH - 0.007, first, 0.003, track, 0x3A3F4BFF);
+        api.rect(left + WIDTH - 0.0078, first + at * track, 0.0046, size * track, accent);
+    }
+    for (i, (label, act)) in list[view.range(offset)].iter().enumerate() {
         let row = first + i as f32 * ROW;
         if matches!(act, Act::Section) {
             if i > 0 {
@@ -756,8 +788,8 @@ unsafe fn panel(api: &Api, t: &Trainer, header: Option<(&str, &[String])>, list:
             api.text(label, left + 0.008, row + 0.009, 0.0145, accent, Align::Left);
             continue;
         }
-        if x >= left && x <= left + WIDTH && y >= row && y < row + ROW {
-            api.bar(bar, left, row, WIDTH, ROW, 0xFFFFFF18);
+        if x >= left && x < left + wide && y >= row && y < row + ROW {
+            api.bar(bar, left, row, wide, ROW, 0xFFFFFF18);
             api.bar(bar + 1, left, row, 0.0022, ROW, accent);
             hovered = Some(*act);
         }
@@ -765,7 +797,7 @@ unsafe fn panel(api: &Api, t: &Trainer, header: Option<(&str, &[String])>, list:
         let shown = crate::lang::tr(label).trim_end_matches('>').trim_end();
         api.text(shown, left + 0.01, row + 0.005, 0.018, 0xE8EAEDFF, Align::Left);
         if matches!(act, Act::Open(_)) {
-            api.arrow(left + WIDTH - 0.012, row + ROW / 2.0, 0.012, accent);
+            api.arrow(left + wide - 0.012, row + ROW / 2.0, 0.012, accent);
         }
         let marked = match act {
             Act::Toggle(s) => Some(t.on[*s as usize]),
@@ -775,7 +807,7 @@ unsafe fn panel(api: &Api, t: &Trainer, header: Option<(&str, &[String])>, list:
         };
         if let Some(active) = marked {
             let color = if active { accent } else { 0x3A3F4BFF };
-            api.rect(left + WIDTH - 0.018, row + 0.008, 0.008, 0.012, color);
+            api.rect(left + wide - 0.018, row + 0.008, 0.008, 0.012, color);
         }
     }
     hovered
@@ -796,6 +828,10 @@ impl Context {
             }
         }
         let (left_click, right_click) = keys::clicks();
+        let notches = keys::wheel();
+        if !keys::left_held() {
+            self.drag = None;
+        }
         if !held {
             return;
         }
@@ -806,7 +842,8 @@ impl Context {
         let aspect = keys::aspect();
         let accent = ACCENTS[t.choice[Setting::Accent as usize]].1;
         if let Some((target, left, top)) = self.chosen {
-            self.popup(api, t, target, left, top, (x, y), left_click || right_click, accent);
+            self.popup(api, t, target, left, top, Mouse { at: (x, y), click: left_click || right_click,
+                pressed: left_click, notches }, accent);
         } else {
             let range = Setting::CtxRange.value(t.choice[Setting::CtxRange as usize]);
             let mut hover = pick(api, x, y, aspect, range, t.is(Switch::CtxSelf)).filter(|h| allowed(t, h.kind));
@@ -822,6 +859,8 @@ impl Context {
                 }
                 if right_click {
                     self.sub = None;
+                    self.scroll = [0; 2];
+                    self.drag = None;
                     self.chosen = Some((h, (x + 0.008).min(0.995 - WIDTH), y));
                 }
             }
@@ -831,7 +870,8 @@ impl Context {
 
     #[allow(clippy::too_many_arguments)]
     unsafe fn popup(&mut self, api: &Api, t: &mut Trainer, target: Target, left: f32, top: f32,
-                    cursor: (f32, f32), click: bool, accent: u32) {
+                    mouse: Mouse, accent: u32) {
+        let Mouse { at: cursor, click, pressed, notches } = mouse;
         if target.kind != Kind::World && !flag(api, DOES_ENTITY_EXIST, target.entity) {
             self.chosen = None;
             return;
@@ -844,28 +884,61 @@ impl Context {
         let info = details(api, &target, names);
         let list = actions(&target, vehicle(api).is_some());
         let title = title(&target);
-        let size = height(list.len(), head(info.len()));
+        let above = head(info.len());
+        let main = view(&list);
+        let size = height(main.rows(), above);
         let top = top.min(0.99 - size).max(0.01);
-        let mut picked = panel(api, t, Some((&title, &info)), &list, left, top, cursor, accent);
+        let sub_at = |sub: Sub, offset: usize| {
+            let range = main.range(offset);
+            let row = list.iter().position(|a| matches!(a.1, Act::Open(s) if s == sub))?;
+            if !range.contains(&row) {
+                return None;
+            }
+            let entries = submenu(sub, &target);
+            let inner = view(&entries);
+            let size = height(inner.rows(), 0.0);
+            let x = if left + 2.0 * WIDTH < 0.995 { left + WIDTH + 0.001 } else { left - WIDTH - 0.001 };
+            let y = (top + above + (row - range.start) as f32 * ROW).min(0.99 - size).max(0.01);
+            Some((entries, inner, x, y, size))
+        };
+        let mut on_bar = false;
+        let over_sub = self.sub.and_then(|s| sub_at(s, self.scroll[0]))
+            .filter(|s| within(cursor, s.2, s.3, s.4));
+        match &over_sub {
+            Some((_, inner, x, y, _)) => {
+                self.scroll[1] = inner.scroll(self.scroll[1], notches);
+                on_bar = self.bar(1, inner, *x, *y + 0.004, cursor, pressed);
+            }
+            None => {
+                let before = self.scroll[0];
+                self.scroll[0] = main.scroll(before, notches);
+                on_bar |= self.bar(0, &main, left, top + above, cursor, pressed);
+                if self.scroll[0] != before {
+                    self.sub = None; // its line has moved
+                }
+            }
+        }
+        let mut picked = panel(api, t, Some((&title, &info)), &list, (self.scroll[0], left, top), cursor, accent);
         let mut inside = within(cursor, left, top, size);
 
         // Un sous-menu s'ouvre au survol, a cote, et se ferme sur une autre ligne.
         match picked {
-            Some(Act::Open(sub)) => self.sub = Some(sub),
+            Some(Act::Open(sub)) => {
+                if self.sub != Some(sub) {
+                    self.scroll[1] = 0;
+                }
+                self.sub = Some(sub);
+            }
             Some(_) => self.sub = None,
             None => {}
         }
-        if let Some(sub) = self.sub {
-            let row = list.iter().position(|a| matches!(a.1, Act::Open(s) if s == sub)).unwrap_or(0);
-            let entries = submenu(sub, &target);
-            let size = height(entries.len(), 0.0);
-            let x = if left + 2.0 * WIDTH < 0.995 { left + WIDTH + 0.001 } else { left - WIDTH - 0.001 };
-            let y = (top + head(info.len()) + row as f32 * ROW).min(0.99 - size).max(0.01);
-            picked = panel(api, t, None, &entries, x, y, cursor, accent).or(picked);
+        if let Some((entries, _, x, y, size)) = self.sub.and_then(|s| sub_at(s, self.scroll[0])) {
+            picked = panel(api, t, None, &entries, (self.scroll[1], x, y), cursor, accent).or(picked);
             inside |= within(cursor, x, y, size);
         }
 
-        if !click {
+        // A click on a scroll bar only scrolls.
+        if !click || on_bar {
             return;
         }
         match picked {
@@ -893,6 +966,19 @@ impl Context {
             None if !inside => self.chosen = None,
             None => {}
         }
+    }
+
+    /// Click or drag on the scroll bar of list `which`, whose rows start at `top`. True if the mouse is on it.
+    fn bar(&mut self, which: usize, view: &View, left: f32, top: f32, (x, y): (f32, f32), pressed: bool) -> bool {
+        let height = view.rows() as f32 * ROW;
+        let over = view.max() > 0 && x >= left + WIDTH - BAR && x <= left + WIDTH && y >= top && y <= top + height;
+        if over && pressed {
+            self.drag = Some(which);
+        }
+        if self.drag == Some(which) && view.max() > 0 {
+            self.scroll[which] = view.at((y - top) / height);
+        }
+        over || self.drag == Some(which)
     }
 
     fn note(&mut self, t: &mut Trainer, title: &str, info: &[String]) {
@@ -998,11 +1084,15 @@ mod showcase {
         info.extend(state.iter().map(|s| s.to_string()));
         let list = actions(target, false);
         let (left, top) = (0.06, 0.07);
-        panel(api, t, Some((&title(target), &info)), &list, left, top, cursor, accent);
+        // The line that opens the submenu is kept on screen.
+        let row = sub.and_then(|s| list.iter().position(|a| matches!(a.1, Act::Open(o) if o == s)));
+        let main = view(&list);
+        let offset = row.map_or(0, |r| (0..=main.max()).find(|&o| main.range(o).contains(&r)).unwrap_or(0));
+        panel(api, t, Some((&title(target), &info)), &list, (offset, left, top), cursor, accent);
         if let Some(sub) = sub {
-            let row = list.iter().position(|a| matches!(a.1, Act::Open(s) if s == sub)).unwrap();
+            let row = row.unwrap() - main.range(offset).start;
             let entries = submenu(sub, target);
-            panel(api, t, None, &entries, left + WIDTH + 0.001, top + head(info.len()) + row as f32 * ROW,
+            panel(api, t, None, &entries, (0, left + WIDTH + 0.001, top + head(info.len()) + row as f32 * ROW),
                 cursor, accent);
         }
     }
@@ -1015,8 +1105,13 @@ mod showcase {
         let mut film = Film::new((60, 50, 760, 860));
         // Top of the row holding the entry that opens `sub`, in the main list.
         let row_of = |target: &Target, sub: Sub| {
-            let index = actions(target, false).iter().position(|a| matches!(a.1, Act::Open(s) if s == sub)).unwrap();
-            0.07 + head(3) + index as f32 * ROW + ROW / 2.0
+            let list = actions(target, false);
+            let index = list.iter().position(|a| matches!(a.1, Act::Open(s) if s == sub)).unwrap();
+            let main = view(&list);
+            let offset = (0..=main.max()).find(|&o| main.range(o).contains(&index)).unwrap_or(0);
+            let index = index - main.range(offset).start;
+            let lines = if target.kind == Kind::Vehicle { 8 } else { 4 };
+            0.07 + head(lines) + index as f32 * ROW + ROW / 2.0
         };
         let mut mouse = (0.2, 0.6);
         let mut glide = |film: &mut Film, target: &Target, sub: Option<Sub>, to: (f32, f32), pictures: usize| {

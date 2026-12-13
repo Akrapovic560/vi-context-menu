@@ -16,6 +16,7 @@ mod panel;
 mod product;
 mod rawinput;
 mod rob;
+mod scroll;
 mod settings;
 mod trainer;
 mod vicehook;

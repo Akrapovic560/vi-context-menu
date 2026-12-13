@@ -1,5 +1,5 @@
 //! Only the context key and, while it is held, the mouse are kept from the game.
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::SeqCst};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, Ordering::SeqCst};
 use windows_sys::Win32::Foundation::{LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows_sys::Win32::System::Threading::GetCurrentProcessId;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
@@ -71,6 +71,7 @@ static CURSOR_Y: AtomicU32 = AtomicU32::new(0x3F00_0000);
 static ASPECT: AtomicU32 = AtomicU32::new(0x3FE3_8E39); // 16/9
 static LEFT: AtomicBool = AtomicBool::new(false);
 static RIGHT: AtomicBool = AtomicBool::new(false);
+static WHEEL: AtomicI32 = AtomicI32::new(0);
 /// Boutons dont on a retenu l'appui (gauche, droit, molette).
 static BUTTONS: [AtomicBool; 3] = [const { AtomicBool::new(false) }; 3];
 
@@ -91,6 +92,18 @@ pub fn aspect() -> f32 {
     f32::from_bits(ASPECT.load(SeqCst))
 }
 
+/// Wheel notches since the last picture, positive towards the user (down the list).
+pub fn wheel() -> i32 {
+    let notches = WHEEL.load(SeqCst) / 120;
+    WHEEL.fetch_sub(notches * 120, SeqCst);
+    -notches
+}
+
+/// Is the left button still down (to drag the scroll bar)?
+pub fn left_held() -> bool {
+    BUTTONS[0].load(SeqCst)
+}
+
 /// (clic gauche, clic droit) depuis la derniere image.
 pub fn clicks() -> (bool, bool) {
     (LEFT.swap(false, SeqCst), RIGHT.swap(false, SeqCst))
@@ -101,6 +114,7 @@ fn hold_context(down: bool) {
         CURSOR_X.store(0.5f32.to_bits(), SeqCst);
         CURSOR_Y.store(0.5f32.to_bits(), SeqCst);
         clicks();
+        WHEEL.store(0, SeqCst);
     }
     CTX_HELD.store(down, SeqCst);
 }
@@ -174,7 +188,11 @@ pub unsafe extern "system" fn mouse_hook(code: i32, wp: WPARAM, lp: LPARAM) -> L
             if message == WM_MOUSEMOVE {
                 move_cursor((*(lp as *const MSLLHOOKSTRUCT)).pt);
             }
-            return 1; // ni camera ni molette pendant la selection
+            if message == WM_MOUSEWHEEL {
+                let delta = ((*(lp as *const MSLLHOOKSTRUCT)).mouseData >> 16) as i16;
+                WHEEL.fetch_add(delta as i32, SeqCst);
+            }
+            return 1; // le jeu ne voit ni camera ni molette pendant la selection
         }
     }
     CallNextHookEx(std::ptr::null_mut(), code, wp, lp)
