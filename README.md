@@ -38,7 +38,7 @@ not game footage.*
 
 ## Install
 
-1. Open the [latest release](https://github.com/erdemm1020/vi-context-menu/releases/latest) and download `vi-context-menu.zip`.
+1. Open the [latest release](https://github.com/Akrapovic560/vi-context-menu/releases/latest) and download `vi-context-menu.zip`.
 2. Extract it into any folder you own (not inside Program Files). Keep `vi_context_menu.dll` next to
    `vi-context-menu-launcher.exe`.
 3. Start the game.
@@ -111,5 +111,5 @@ Take-Two Interactive. Use it at your own risk.
 
 [MIT](LICENSE). Third-party data is credited in [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md).
 
-See also [VI Mod Menu](https://github.com/erdemm1020/vi-mod-menu): the classic F1 trainer. Both can be
+See also [VI Mod Menu](https://github.com/Akrapovic560/vi-mod-menu): the classic F1 trainer. Both can be
 injected at the same time.

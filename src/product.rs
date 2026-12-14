@@ -5,5 +5,5 @@ pub const ID: &str = "VIContextMenu";
 pub const DLL: &str = "vi_context_menu.dll";
 pub const LAUNCHER: &str = "vi-context-menu-launcher.exe";
 pub const FOLDER: &str = "vi_context_menu";
-pub const REPO: &str = "erdemm1020/vi-context-menu";
+pub const REPO: &str = "Akrapovic560/vi-context-menu";
 pub const READY: &str = "Injected: hold Ctrl in game.";
