@@ -28,6 +28,43 @@ const UPDATE: usize = 3;
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 static STATUS: Mutex<String> = Mutex::new(String::new());
+/// What GitHub last said about new versions.
+static NEWS: Mutex<News> = Mutex::new(News::Checking);
+
+#[derive(Clone)]
+enum News {
+    Checking,
+    UpToDate,
+    Available(String),
+    Unknown,
+}
+
+impl News {
+    fn from(answer: Result<String, String>) -> Self {
+        match answer {
+            Ok(tag) if numbers(&tag) > numbers(VERSION) => Self::Available(tag),
+            Ok(_) => Self::UpToDate,
+            Err(_) => Self::Unknown,
+        }
+    }
+
+    /// The line under the window title.
+    fn line(&self) -> String {
+        match self {
+            Self::Checking => format!("Version {VERSION}  -  checking for updates..."),
+            Self::UpToDate => format!("Version {VERSION}  -  up to date"),
+            Self::Available(tag) => format!("Version {VERSION}  -  UPDATE AVAILABLE: {tag}"),
+            Self::Unknown => format!("Version {VERSION}  -  could not check for updates"),
+        }
+    }
+
+    fn button(&self) -> String {
+        match self {
+            Self::Available(tag) => format!("Update to {tag}"),
+            _ => "Update".into(),
+        }
+    }
+}
 static BUSY: AtomicBool = AtomicBool::new(false);
 static mut LABEL: HWND = null_mut();
 static mut BUTTONS: [HWND; 3] = [null_mut(); 3];
@@ -234,7 +271,9 @@ fn replace(folder: &Path, name: &str) -> std::io::Result<()> {
 
 fn update() -> Result<String, String> {
     say("Checking for updates...");
-    let tag = latest()?;
+    let answer = latest();
+    *NEWS.lock().unwrap() = News::from(answer.clone());
+    let tag = answer?;
     if numbers(&tag) <= numbers(VERSION) {
         return Ok(format!("Already up to date (v{VERSION})."));
     }
@@ -274,6 +313,16 @@ fn start(command: usize) {
         say(result.unwrap_or_else(|e| format!("Error: {e}")));
         BUSY.store(false, SeqCst);
     });
+}
+
+/// Only writes a text that changed, so the window does not flicker.
+unsafe fn set_text(window: HWND, text: &str) {
+    let text = wide(text);
+    let mut shown = [0u16; 512];
+    let length = GetWindowTextW(window, shown.as_mut_ptr(), 512) as usize;
+    if shown[..length] != text[..text.len() - 1] {
+        SetWindowTextW(window, text.as_ptr());
+    }
 }
 
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
@@ -319,12 +368,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 _ if !ready => "Game: running  -  waiting for ViceHook",
                 _ => "Game: running  -  menu: not injected",
             };
-            let text = wide(&format!("Version {VERSION}\n{state}\n{}", STATUS.lock().unwrap()));
-            let mut shown = [0u16; 512];
-            let len = GetWindowTextW(LABEL, shown.as_mut_ptr(), 512) as usize;
-            if shown[..len] != text[..text.len() - 1] {
-                SetWindowTextW(LABEL, text.as_ptr());
-            }
+            let news = NEWS.lock().unwrap().clone();
+            set_text(BUTTONS[2], &news.button());
+            set_text(LABEL, &format!("{}\n{state}\n{}", news.line(), STATUS.lock().unwrap()));
         }
         WM_DESTROY => PostQuitMessage(0),
         _ => return DefWindowProcW(hwnd, msg, wp, lp),
@@ -347,12 +393,11 @@ fn main() {
         }
     }
     say("Waiting for the game...");
-    std::thread::spawn(|| {
-        if let Ok(tag) = latest() {
-            if numbers(&tag) > numbers(VERSION) {
-                say(format!("Update {tag} available: click Update."));
-            }
-        }
+    // Checked at start, then every half hour: the window may stay open for long.
+    std::thread::spawn(|| loop {
+        let news = News::from(latest());
+        *NEWS.lock().unwrap() = news;
+        sleep(Duration::from_secs(30 * 60));
     });
     unsafe {
         let instance = GetModuleHandleW(null());
@@ -395,6 +440,15 @@ mod tests {
     fn versions_compare() {
         assert!(numbers("v1.10.0") > numbers("1.9.3"));
         assert!(numbers("v1.0.0") <= numbers("1.0.0"));
+    }
+
+    #[test]
+    fn the_window_says_when_there_is_an_update() {
+        let news = News::from(Ok("v99.0.0".into()));
+        assert!(news.line().contains("UPDATE AVAILABLE: v99.0.0"));
+        assert_eq!(news.button(), "Update to v99.0.0");
+        assert!(News::from(Ok(format!("v{VERSION}"))).line().ends_with("up to date"));
+        assert!(News::from(Err("offline".into())).line().ends_with("could not check for updates"));
     }
 
     /// Needs a published release: cargo test --bins -- --ignored

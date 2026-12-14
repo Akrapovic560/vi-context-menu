@@ -52,7 +52,7 @@ another process, which is what such warnings look for. The source is here and re
 
 ## Update
 
-Click **Update** in the launcher. It downloads the latest release, checks the files against
+The launcher shows its version and tells you when a new one exists. Click **Update**. It downloads the latest release, checks the files against
 `SHA256SUMS`, replaces them, injects again and restarts itself.
 
 ## Uninstall
