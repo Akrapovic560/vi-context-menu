@@ -7,6 +7,7 @@ use crate::scroll::View;
 use crate::overlay;
 use std::sync::atomic::Ordering::SeqCst;
 use crate::trainer::Trainer;
+use crate::weapons::Effect;
 use crate::vicehook::{Align, Api, Arg::{self, E, F, I}, Entity};
 use std::time::Instant;
 
@@ -42,6 +43,7 @@ struct Target {
 enum Sub {
     Health, Look, Movement, Police, Weapons, World, Time, Weather, Travel, MyCar, Me,
     Behave, Doors, Engine, Condition, Driving, Physics, Move, Tools, Explosions,
+    Shots, Loadouts, Category(&'static str), Cars, CarCategory(&'static str),
 }
 
 #[derive(Clone, Copy)]
@@ -58,6 +60,8 @@ enum Act {
     TeleportHere,
     Mark(Tag), Untag, Drink, Swing(f32), Ghost(bool),
     Open(Sub),
+    Give(u32), SaveLoadout(usize), LoadLoadout(usize), Effect(Effect),
+    Spawn(u64),
     /// Titre de section : ne se selectionne pas.
     Section,
 }
@@ -157,7 +161,7 @@ fn actions(target: &Target, in_car: bool) -> Entries {
             None => vec![("C'est une porte", Mark(Tag::Door)), ("C'est un distributeur", Mark(Tag::Vending))],
         },
         Kind::World => {
-            return vec![("Me teleporter ici", TeleportHere),
+            return vec![("Me teleporter ici", TeleportHere), ("Voitures  >", open(Sub::Cars)),
                 ("Explosions  >", open(Sub::Explosions)), ("Teleportation  >", open(Sub::Travel)),
                 ("Monde  >", open(Sub::World)), ("Heure  >", open(Sub::Time)),
                 ("Meteo  >", open(Sub::Weather)), ("Options (F2)", OpenSettings), ("Noter ces infos", Note)];
@@ -165,6 +169,54 @@ fn actions(target: &Target, in_car: bool) -> Entries {
     };
     list.extend([("Deplacer  >", open(Sub::Move)), ("Physique  >", open(Sub::Physics)),
         ("Outils  >", open(Sub::Tools)), ("Noter ces infos", Note)]);
+    list
+}
+
+/// Shot effects, loadouts, then one submenu per category of weapons.
+fn weapons_menu() -> Entries {
+    use Act::*;
+    let mut list: Entries = vec![("Effets de tir  >", Open(Sub::Shots)), ("Mon equipement  >", Open(Sub::Loadouts))];
+    let mut group = "";
+    for weapon in crate::weapons::list() {
+        if weapon.group != group {
+            group = weapon.group;
+            list.push((group, Open(Sub::Category(group))));
+        }
+    }
+    list
+}
+
+fn shots_menu() -> Entries {
+    use Act::*;
+    use self::Effect as E;
+    vec![("Aimbot", Effect(E::Aimbot)), ("Tir rapide", Effect(E::Rapid)),
+        ("Chargeur infini", Toggle(Switch::InfiniteAmmo)), ("Degats x2", Effect(E::Damage2)),
+        ("Degats x5", Effect(E::Damage5)), ("Degats x10", Effect(E::Damage10)),
+        ("Un tir = un mort", Effect(E::Kill)), ("Munitions explosives", Effect(E::Explosive)),
+        ("Grosses explosions", Effect(E::BigExplosive)), ("Tirer des voitures", Effect(E::Cars))]
+}
+
+fn loadouts_menu() -> Entries {
+    use Act::*;
+    vec![("Enregistrer equipement 1", SaveLoadout(0)), ("Reprendre equipement 1", LoadLoadout(0)),
+        ("Enregistrer equipement 2", SaveLoadout(1)), ("Reprendre equipement 2", LoadLoadout(1)),
+        ("Enregistrer equipement 3", SaveLoadout(2)), ("Reprendre equipement 3", LoadLoadout(2))]
+}
+
+/// (category, name, model) of every vehicle.
+fn cars() -> &'static [(&'static str, String, u64)] {
+    static CARS: std::sync::OnceLock<Vec<(&str, String, u64)>> = std::sync::OnceLock::new();
+    CARS.get_or_init(crate::data::vehicles)
+}
+
+/// One submenu per category of vehicles.
+fn cars_menu() -> Entries {
+    let mut list: Entries = Vec::new();
+    for (category, ..) in cars() {
+        if !list.iter().any(|line| line.0 == *category) {
+            list.push((category, Act::Open(Sub::CarCategory(category))));
+        }
+    }
     list
 }
 
@@ -194,7 +246,14 @@ fn submenu(sub: Sub, target: &Target) -> Entries {
             ("3 etoiles", Set(Setting::Stars, 2)), ("5 etoiles", Set(Setting::Stars, 4)),
             ("Police aveugle", Toggle(S::PoliceBlind)), ("Pas de policiers", Toggle(S::NoCops)),
             ("Personne ne me voit", Toggle(S::Ignored))],
-        Sub::Weapons => vec![("Chargeur infini", Toggle(S::InfiniteAmmo))],
+        Sub::Weapons => weapons_menu(),
+        Sub::Shots => shots_menu(),
+        Sub::Loadouts => loadouts_menu(),
+        Sub::Cars => cars_menu(),
+        Sub::CarCategory(category) => cars().iter().filter(|c| c.0 == category)
+            .map(|c| (c.1.as_str(), Spawn(c.2))).collect(),
+        Sub::Category(group) => crate::weapons::list().iter().filter(|w| w.group == group)
+            .map(|w| (w.name, Give(w.hash))).collect(),
         Sub::World => vec![("Aucune circulation", Toggle(S::NoTraffic)), ("Rues desertes", Toggle(S::NoPeds)),
             ("Panique generale", Toggle(S::Panic)), ("Vitesse 0.25x", Set(Setting::GameSpeed, 1)),
             ("Vitesse 0.5x", Set(Setting::GameSpeed, 2)), ("Vitesse normale", Set(Setting::GameSpeed, 4)),
@@ -268,6 +327,27 @@ fn submenu(sub: Sub, target: &Target) -> Entries {
     }
 }
 
+/// Where the camera looks.
+pub(crate) struct Aim {
+    pub at: [f32; 3],
+    pub entity: Entity,
+    pub direction: [f32; 3],
+    /// False when nothing was in range.
+    pub hit: bool,
+}
+
+pub(crate) unsafe fn aim(api: &Api, range: f32) -> Option<Aim> {
+    let (from, pitch, yaw) = camera(api);
+    let direction = [-yaw.sin() * pitch.cos(), yaw.cos() * pitch.cos(), pitch.sin()];
+    let to = [0, 1, 2].map(|i| from[i] + direction[i] * range);
+    let (mut at, mut entity) = ray(api, from, to, ped(api))?;
+    if let Some(car) = vehicle(api).filter(|&c| c == entity) {
+        (at, entity) = ray(api, from, to, car)?;
+    }
+    let travelled = [0, 1, 2].map(|i| (at[i] - from[i]).powi(2)).iter().sum::<f32>().sqrt();
+    Some(Aim { at, entity, direction, hit: travelled > 0.5 && travelled < range - 1.0 })
+}
+
 /// Quelle partie du vehicule est sous le curseur.
 unsafe fn part(api: &Api, car: Entity, at: [f32; 3]) -> usize {
     let origin = position(api, car);
@@ -312,13 +392,17 @@ pub struct Context {
     /// Cible choisie et coin haut gauche de son menu.
     chosen: Option<(Target, f32, f32)>,
     sub: Option<Sub>,
-    /// Buttons scrolled past in the menu and in the submenu.
-    scroll: [usize; 2],
+    /// Submenu of the submenu (a category of weapons).
+    deeper: Option<Sub>,
+    /// Buttons scrolled past in the menu, the submenu and the one after.
+    scroll: [usize; 3],
     /// Scroll bar being dragged.
     drag: Option<usize>,
     tags: Option<Vec<(u64, Tag)>>,
     /// Noms connus des modeles (vehicules et personnages).
     names: Option<Vec<(u64, String)>>,
+    /// The selected entity, made see-through, and its opacity before that.
+    dimmed: Option<(Entity, u64)>,
     /// Personnage en cours de reanimation.
     reviving: Option<(Entity, Instant)>,
     /// Vehicule dont on attend que le volant se libere.
@@ -543,6 +627,11 @@ unsafe fn perform(api: &Api, t: &mut Trainer, act: Act, target: &Target) {
     let e = target.entity;
     match act {
         Act::Delete => delete(api, target),
+        Act::Spawn(model) => t.spawn_at(api, model, [target.at[0], target.at[1], target.at[2] + 0.5], false),
+        Act::Give(weapon) => crate::weapons::give(weapon),
+        Act::SaveLoadout(slot) => crate::weapons::save_loadout(api, t, slot),
+        Act::LoadLoadout(slot) => crate::weapons::load_loadout(t, slot),
+        Act::Effect(effect) => crate::weapons::toggle(effect),
         Act::OpenSettings => t.open_settings = true,
         Act::KillEngine => {
             crate::engine::kill(api, e);
@@ -752,6 +841,13 @@ fn within((x, y): (f32, f32), left: f32, top: f32, height: f32) -> bool {
     x >= left && x <= left + WIDTH && y >= top && y <= top + height
 }
 
+/// Left edges of the submenu and of the one after, for a menu at `left`. Both go the same way, so the mouse never
+/// has to cross the menu to reach the third column: to the right if all three fit there, else to the left.
+fn columns(left: f32) -> [f32; 2] {
+    let step = if left + 3.0 * WIDTH + 0.002 < 0.995 { WIDTH + 0.001 } else { -WIDTH - 0.001 };
+    [left + step, left + 2.0 * step]
+}
+
 /// Dessine une liste ; renvoie l'action sous le curseur. Le titre et les infos ne se selectionnent pas.
 unsafe fn panel(api: &Api, t: &Trainer, header: Option<(&str, &[String])>, list: &[(&str, Act)],
                 (offset, left, top): (usize, f32, f32), (x, y): (f32, f32), accent: u32) -> Option<Act> {
@@ -771,7 +867,8 @@ unsafe fn panel(api: &Api, t: &Trainer, header: Option<(&str, &[String])>, list:
         api.rect(left + 0.008, top + above - 0.004, WIDTH - 0.016, 0.0015, 0x3A3F4BFF);
         first = top + above;
     }
-    let bar = if header.is_some() { 2 } else { 4 };
+    // One highlight per column.
+    let bar = if header.is_some() { 2 } else { 4 + 2 * (left * 100.0) as usize };
     let mut hovered = None;
     if scrolls {
         let track = view.rows() as f32 * ROW;
@@ -801,6 +898,7 @@ unsafe fn panel(api: &Api, t: &Trainer, header: Option<(&str, &[String])>, list:
         }
         let marked = match act {
             Act::Toggle(s) => Some(t.on[*s as usize]),
+            Act::Effect(e) => Some(crate::weapons::on(*e)),
             Act::Set(s @ (Setting::CtxKey | Setting::CtxSens | Setting::CtxRange | Setting::Language
                 | Setting::Accent), i) => Some(t.choice[*s as usize] == *i),
             _ => None,
@@ -814,6 +912,33 @@ unsafe fn panel(api: &Api, t: &Trainer, header: Option<(&str, &[String])>, list:
 }
 
 impl Context {
+    /// Gives the dimmed entity its opacity back.
+    pub unsafe fn release(&mut self, api: &Api) {
+        let Some((entity, before)) = self.dimmed.take() else { return };
+        if !flag(api, DOES_ENTITY_EXIST, entity) {
+            return;
+        }
+        if (1..255).contains(&before) {
+            api.call(SET_ENTITY_ALPHA, &[E(entity), I(before), I(0)]);
+        } else {
+            api.call(RESET_ENTITY_ALPHA, &[E(entity)]);
+        }
+    }
+
+    /// What has its menu open is see-through, so it stands out. Not the ground.
+    unsafe fn highlight(&mut self, api: &Api) {
+        let wanted = self.chosen.filter(|c| c.0.kind != Kind::World).map(|c| c.0.entity);
+        if self.dimmed.map(|d| d.0) == wanted {
+            return;
+        }
+        self.release(api);
+        if let Some(entity) = wanted.filter(|&e| flag(api, DOES_ENTITY_EXIST, e)) {
+            let before = api.call(GET_ENTITY_ALPHA, &[E(entity)])[0] & 0xFFFF_FFFF;
+            api.call(SET_ENTITY_ALPHA, &[E(entity), I(150), I(0)]);
+            self.dimmed = Some((entity, before));
+        }
+    }
+
     /// Appele a chaque image.
     pub unsafe fn frame(&mut self, api: &Api, t: &mut Trainer) {
         self.board(api, t);
@@ -827,6 +952,7 @@ impl Context {
                 api.call(SET_TIME_SCALE, &[F(if held { 0.1 } else { speed })]);
             }
         }
+        self.highlight(api);
         let (left_click, right_click) = keys::clicks();
         let notches = keys::wheel();
         if !keys::left_held() {
@@ -859,7 +985,8 @@ impl Context {
                 }
                 if right_click {
                     self.sub = None;
-                    self.scroll = [0; 2];
+                    self.scroll = [0; 3];
+                    self.deeper = None;
                     self.drag = None;
                     self.chosen = Some((h, (x + 0.008).min(0.995 - WIDTH), y));
                 }
@@ -882,40 +1009,56 @@ impl Context {
                 .collect()
         });
         let info = details(api, &target, names);
+        if target.kind == Kind::Me {
+            crate::weapons::load(api);
+        }
         let list = actions(&target, vehicle(api).is_some());
         let title = title(&target);
         let above = head(info.len());
         let main = view(&list);
         let size = height(main.rows(), above);
         let top = top.min(0.99 - size).max(0.01);
-        let sub_at = |sub: Sub, offset: usize| {
-            let range = main.range(offset);
-            let row = list.iter().position(|a| matches!(a.1, Act::Open(s) if s == sub))?;
+        // A submenu opens beside the line it comes from: (entries, view, x, y, height).
+        let beside = |sub: Sub, parent: &Entries, offset: usize, top: f32, x: f32| {
+            let shown = view(parent);
+            let range = shown.range(offset);
+            let row = parent.iter().position(|a| matches!(a.1, Act::Open(s) if s == sub))?;
             if !range.contains(&row) {
                 return None;
             }
             let entries = submenu(sub, &target);
             let inner = view(&entries);
             let size = height(inner.rows(), 0.0);
-            let x = if left + 2.0 * WIDTH < 0.995 { left + WIDTH + 0.001 } else { left - WIDTH - 0.001 };
-            let y = (top + above + (row - range.start) as f32 * ROW).min(0.99 - size).max(0.01);
+            let y = (top + (row - range.start) as f32 * ROW).min(0.99 - size).max(0.01);
             Some((entries, inner, x, y, size))
         };
+        let [first_x, second_x] = columns(left);
+        let first = |me: &Self| me.sub.and_then(|s| beside(s, &list, me.scroll[0], top + above, first_x));
+        let second = |me: &Self| {
+            let (entries, _, _, y, _) = first(me)?;
+            beside(me.deeper?, &entries, me.scroll[1], y, second_x)
+        };
+        // Long lists move faster under the wheel.
+        let fast = |view: &View| if view.max() > 20 { 3 } else { 1 };
         let mut on_bar = false;
-        let over_sub = self.sub.and_then(|s| sub_at(s, self.scroll[0]))
-            .filter(|s| within(cursor, s.2, s.3, s.4));
-        match &over_sub {
-            Some((_, inner, x, y, _)) => {
-                self.scroll[1] = inner.scroll(self.scroll[1], notches);
-                on_bar = self.bar(1, inner, *x, *y + 0.004, cursor, pressed);
+        let over_second = second(self).filter(|s| within(cursor, s.2, s.3, s.4));
+        let over_first = first(self).filter(|s| within(cursor, s.2, s.3, s.4));
+        if let Some((_, inner, x, y, _)) = &over_second {
+            self.scroll[2] = inner.scroll(self.scroll[2], notches * fast(inner));
+            on_bar = self.bar(2, inner, *x, *y + 0.004, cursor, pressed);
+        } else if let Some((_, inner, x, y, _)) = &over_first {
+            let before = self.scroll[1];
+            self.scroll[1] = inner.scroll(before, notches * fast(inner));
+            on_bar = self.bar(1, inner, *x, *y + 0.004, cursor, pressed);
+            if self.scroll[1] != before {
+                self.deeper = None; // its line has moved
             }
-            None => {
-                let before = self.scroll[0];
-                self.scroll[0] = main.scroll(before, notches);
-                on_bar |= self.bar(0, &main, left, top + above, cursor, pressed);
-                if self.scroll[0] != before {
-                    self.sub = None; // its line has moved
-                }
+        } else {
+            let before = self.scroll[0];
+            self.scroll[0] = main.scroll(before, notches);
+            on_bar |= self.bar(0, &main, left, top + above, cursor, pressed);
+            if self.scroll[0] != before {
+                self.sub = None;
             }
         }
         let mut picked = panel(api, t, Some((&title, &info)), &list, (self.scroll[0], left, top), cursor, accent);
@@ -926,14 +1069,33 @@ impl Context {
             Some(Act::Open(sub)) => {
                 if self.sub != Some(sub) {
                     self.scroll[1] = 0;
+                    self.deeper = None;
                 }
                 self.sub = Some(sub);
             }
             Some(_) => self.sub = None,
             None => {}
         }
-        if let Some((entries, _, x, y, size)) = self.sub.and_then(|s| sub_at(s, self.scroll[0])) {
-            picked = panel(api, t, None, &entries, (self.scroll[1], x, y), cursor, accent).or(picked);
+        if self.sub.is_none() {
+            self.deeper = None;
+        }
+        if let Some((entries, _, x, y, size)) = first(self) {
+            let under = panel(api, t, None, &entries, (self.scroll[1], x, y), cursor, accent);
+            inside |= within(cursor, x, y, size);
+            match under {
+                Some(Act::Open(sub)) => {
+                    if self.deeper != Some(sub) {
+                        self.scroll[2] = 0;
+                    }
+                    self.deeper = Some(sub);
+                }
+                Some(_) => self.deeper = None,
+                None => {}
+            }
+            picked = under.or(picked);
+        }
+        if let Some((entries, _, x, y, size)) = second(self) {
+            picked = panel(api, t, None, &entries, (self.scroll[2], x, y), cursor, accent).or(picked);
             inside |= within(cursor, x, y, size);
         }
 
@@ -945,6 +1107,7 @@ impl Context {
             Some(Act::Open(_)) => {}
             Some(Act::Note) => self.note(t, &title, &info),
             Some(act) => {
+                self.release(api);
                 match act {
                     Act::Revive => self.revive(api, target.entity),
                     Act::Drive => self.take_wheel(api, target.entity),
@@ -960,7 +1123,10 @@ impl Context {
                     }
                     _ => perform(api, t, act, &target),
                 }
-                self.chosen = None;
+                // The weapons stay open: several choices are made in a row.
+                if self.sub != Some(Sub::Weapons) {
+                    self.chosen = None;
+                }
             }
             // Clic a cote : ferme. Clic sur les infos : rien.
             None if !inside => self.chosen = None,
@@ -1056,6 +1222,33 @@ impl Context {
         }
     }
 
+}
+
+#[cfg(test)]
+mod menus {
+    use super::*;
+
+    #[test]
+    fn the_three_columns_are_on_screen_and_in_a_row() {
+        for i in 0..=1000 {
+            // Every place a menu can open.
+            let left = i as f32 / 1000.0 * (0.995 - WIDTH);
+            let [second, third] = columns(left);
+            assert!(third > -0.001 && third + WIDTH < 1.0, "{left}");
+            // Side by side, in order: the menu is never between the second and the third.
+            assert!((left < second && second < third) || (left > second && second > third), "{left}");
+        }
+    }
+
+    #[test]
+    fn every_vehicle_is_in_a_category() {
+        let listed: usize = cars_menu().iter().map(|line| match line.1 {
+            Act::Open(Sub::CarCategory(category)) => cars().iter().filter(|c| c.0 == category).count(),
+            _ => 0,
+        }).sum();
+        assert_eq!(listed, cars().len());
+        assert!(listed > 300);
+    }
 }
 
 /// Pictures of the README, drawn by the menu's own code (no game needed):

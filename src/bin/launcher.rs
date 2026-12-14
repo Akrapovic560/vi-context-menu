@@ -294,6 +294,29 @@ fn update() -> Result<String, String> {
     Ok(format!("Updated to {tag}. Restarting..."))
 }
 
+fn installed() -> bool {
+    folder().is_ok_and(|f| f.join(product::DLL).is_file())
+}
+
+/// The launcher alone is enough: it fetches the menu from the latest release.
+fn install() -> Result<String, String> {
+    say("Downloading the menu...");
+    let tag = latest()?;
+    let folder = folder()?;
+    for name in download(&tag, &folder)? {
+        // The launcher itself is only replaced by a newer one.
+        if name == product::LAUNCHER && numbers(&tag) <= numbers(VERSION) {
+            let _ = std::fs::remove_file(folder.join(format!("{name}.new")));
+            continue;
+        }
+        replace(&folder, name).map_err(|e| format!("{name}: {e}"))?;
+        if name == product::LAUNCHER {
+            RESTART.store(true, SeqCst);
+        }
+    }
+    Ok(format!("Installed {tag}."))
+}
+
 /// Runs a button without freezing the window.
 fn start(command: usize) {
     if BUSY.swap(true, SeqCst) {
@@ -301,6 +324,8 @@ fn start(command: usize) {
     }
     std::thread::spawn(move || {
         let result = match command {
+            // Without the menu file, both buttons fetch it.
+            INJECT | UPDATE if !installed() => install(),
             UPDATE => update(),
             _ => game().ok_or_else(|| "the game is not running".to_string()).and_then(|pid| match command {
                 INJECT => inject(pid).map(|()| match std::env::var_os(UPDATED) {
@@ -329,7 +354,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
     static WAITING: AtomicBool = AtomicBool::new(true);
     match msg {
         WM_COMMAND => {
-            if wp & 0xFFFF != UPDATE {
+            // Installing keeps waiting for the game: it is injected right after.
+            if wp & 0xFFFF == EJECT || (wp & 0xFFFF == INJECT && installed()) {
                 WAITING.store(false, SeqCst);
             }
             start(wp & 0xFFFF);
@@ -353,16 +379,19 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             if pid.is_none() && !WAITING.swap(true, SeqCst) {
                 say("Waiting for the game...");
             }
-            if ready && !busy && WAITING.load(SeqCst) {
+            let installed = installed();
+            if installed && ready && !busy && WAITING.load(SeqCst) {
                 WAITING.store(false, SeqCst);
                 start(INJECT);
             }
             let (pid, busy) = (game(), BUSY.load(SeqCst));
             let injected = pid.is_some_and(active);
-            for (button, usable) in BUTTONS.into_iter().zip([ready && !injected, injected, true]) {
+            for (button, usable) in BUTTONS.into_iter().zip([!installed || (ready && !injected), injected, true]) {
                 EnableWindow(button, (usable && !busy) as i32);
             }
+            set_text(BUTTONS[0], if installed { "Inject" } else { "Install" });
             let state = match (pid, injected) {
+                _ if !installed => "Menu not installed: click Install",
                 (None, _) => "Game: not running",
                 (_, true) => "Game: running  -  menu: injected",
                 _ if !ready => "Game: running  -  waiting for ViceHook",
@@ -393,6 +422,10 @@ fn main() {
         }
     }
     say("Waiting for the game...");
+    // First run with the launcher alone: fetch the menu without being asked.
+    if !installed() {
+        start(INJECT);
+    }
     // Checked at start, then every half hour: the window may stay open for long.
     std::thread::spawn(|| loop {
         let news = News::from(latest());

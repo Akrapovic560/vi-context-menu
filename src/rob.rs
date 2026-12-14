@@ -205,13 +205,13 @@ fn task_token(program: u64) -> Option<u64> {
 }
 
 /// A running give: the task is held until the game says it is done.
-struct Give {
+pub(crate) struct Give {
     holder: [u64; 4],
     slot: u64,
 }
 
 /// `swap`: when there is no room, replace the weapon of the same kind.
-unsafe fn give(api: &Api, weapon: u32, swap: bool) -> Option<Give> {
+pub(crate) unsafe fn give(api: &Api, weapon: u32, swap: bool) -> Option<Give> {
     let base = game()?;
     let (program, slot) = program(base)?;
     let token = task_token(program)?;
@@ -229,7 +229,7 @@ unsafe fn give(api: &Api, weapon: u32, swap: bool) -> Option<Give> {
 }
 
 /// Releases the task once the game has finished it.
-unsafe fn done(give: &mut Give) -> bool {
+pub(crate) unsafe fn done(give: &mut Give) -> bool {
     let handle = give.holder[0] as u32;
     if handle == 0 {
         return true;

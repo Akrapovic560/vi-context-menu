@@ -13,6 +13,9 @@ Taking cash and weapons (`src/rob.rs`) uses the addresses and method of Kerosene
 Where `data/locations.txt` is present, its positions come from "GTA VI Landmarks Data" (CC BY 4.0) by
 gtadb.org and contributors, https://map.gtadb.org (reformatted, regions and categories added).
 
+The weapon names (`data/weapons.txt`) come from Kerosene (`weapons_default.inc`, MIT), which took them from the
+game's own text table.
+
 ## ContextMenu
 
 The behaviour of the context menu (hold a key, point, click) was inspired by

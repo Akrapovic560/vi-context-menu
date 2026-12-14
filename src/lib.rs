@@ -20,6 +20,7 @@ mod scroll;
 mod settings;
 mod trainer;
 mod vicehook;
+mod weapons;
 
 use std::ffi::c_void;
 use std::ptr::{null, null_mut};
@@ -130,6 +131,8 @@ unsafe extern "C" fn script() {
                 settings::save(&trainer);
                 trainer.restore(api);
                 engine::restore_all(api);
+                weapons::clear(api);
+                context.release(api);
                 STOPPED.store(true, SeqCst);
                 log::write("ejected");
             }
@@ -157,6 +160,7 @@ unsafe extern "C" fn script() {
             context.frame(api, &mut trainer);
             rob::tick(api, &mut trainer);
             engine::tick(api);
+            weapons::tick(api, &mut trainer, keys::context_held());
             if settings_panel.open {
                 settings_panel.draw(api, &trainer);
             } else {

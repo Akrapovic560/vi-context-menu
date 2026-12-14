@@ -22,6 +22,11 @@ not game footage.*
   the HUD shows it after your next purchase)
 - **Objects:** move, turn, freeze, delete; mark an object as a door or a vending machine
 - **Yourself:** health, appearance, movement, police, teleport, time, weather
+- **Weapons** (on yourself): every weapon by category, three saved loadouts, aimbot, rapid fire, damage x2, x5
+  or x10, one shot kills, explosive rounds, firing cars (giving weapons only works on game build
+  "Xbox Series 1.0.2.1")
+- **Vehicle spawner** (on the ground): all the game's vehicles by category, placed where you click
+- **Selection:** what has its menu open turns see-through, then gets its opacity back
 - **Everything:** coordinates, model, heading, health and condition shown above the actions
 - **Compact:** six buttons at a time under the information, with a scroll bar (mouse wheel, click or drag)
 - **Vehicle report:** engine, body, tank, lock, tyres, tracker, and an indicative WAiNK sale value and
@@ -38,11 +43,12 @@ not game footage.*
 
 ## Install
 
-1. Open the [latest release](https://github.com/Akrapovic560/vi-context-menu/releases/latest) and download `vi-context-menu.zip`.
-2. Extract it into any folder you own (not inside Program Files). Keep `vi_context_menu.dll` next to
+1. Open the [latest release](https://github.com/Akrapovic560/vi-context-menu/releases/latest) and download
    `vi-context-menu-launcher.exe`.
+2. Put it in any folder you own (not inside Program Files).
 3. Start the game.
-4. Run `vi-context-menu-launcher.exe`. It waits for the game (`vodka.exe` by default) and ViceHook, then
+4. Run it. The first time, it downloads `vi_context_menu.dll` next to itself (the **Install** button tries again
+   if that fails). It then waits for the game (`vodka.exe` by default) and ViceHook, then
    injects by itself. **Inject**, **Eject** and **Update** are also buttons in its window.
    If your game process has another name, pass it as an argument: `vi-context-menu-launcher.exe mygame.exe`.
 
